@@ -1,0 +1,496 @@
+# Reusable release for a version tag: takes the artifacts that push.yml built in the same run,
+# checks their checksums and their binding to the calling repository and tag, signs and publishes
+# them. Nothing is rebuilt here.
+#
+#   image    pushed to ghcr.io by digest (bytes of the OCI archive unchanged, an existing tag is
+#            never moved), then signed by digest with cosign in a separate job that never sees
+#            the archive (organisation key, no transparency log), checked against cosign.pub
+#   module   the unsigned package signed with ed25519 (the format of the kernel's pack.mjs:
+#            signature over the SHA-256 of the package, hex), checked against the organisation's
+#            public key, attached to the tag's release and uploaded to i3cm-registry
+#   dist     extra release files (e.g. the kernel's WIT package) attached to the tag's release
+#   list     proposal of the signed list's entries as a pull request in i3cm-registry: a gated
+#            placeholder, skipped unless tuf-entry is set and the registry token exists
+#
+# All jobs run on GitHub-hosted runners, only for tag pushes of a commit on the default branch.
+# Jobs that read secrets run in the environment `release`; each secret is read only by the step
+# that needs it and never printed.
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: "rust-workspace | module | image (as given to push.yml)"
+        type: string
+        required: true
+      package-name:
+        description: "Module name of the package (module); must match the package's manifest and the repository."
+        type: string
+        default: ""
+      package-sha256:
+        description: "push.yml output package-sha256."
+        type: string
+        default: ""
+      package-artifact:
+        description: "push.yml output package-artifact."
+        type: string
+        default: ""
+      dist-sha256:
+        description: "push.yml output dist-sha256."
+        type: string
+        default: ""
+      dist-artifact:
+        description: "push.yml output dist-artifact."
+        type: string
+        default: ""
+      image-name:
+        description: "Image without tag (as given to push.yml); must belong to the repository."
+        type: string
+        default: ""
+      image-sha256:
+        description: "push.yml output image-sha256."
+        type: string
+        default: ""
+      image-digest:
+        description: "push.yml output image-digest."
+        type: string
+        default: ""
+      image-artifact:
+        description: "push.yml output image-artifact."
+        type: string
+        default: ""
+      cosign-public-key:
+        description: "Path of the cosign public key in the repository; the signature is verified against it."
+        type: string
+        default: cosign.pub
+      signing-public-key:
+        description: "Expected ed25519 public key (hex) of I3CM_SIGNING_KEY."
+        type: string
+        default: 5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0
+      registry-repository:
+        description: "Repository that holds the module packages as release assets and the signed list."
+        type: string
+        default: i3cm-org/i3cm-registry
+      tuf-entry:
+        description: "Propose the list entries as a pull request in registry-repository (needs I3CM_REGISTRY_TOKEN)."
+        type: boolean
+        default: false
+      image-roles:
+        description: "Roles of the image for its list entry, JSON array (e.g. [\"kernel\"])."
+        type: string
+        default: "[]"
+      cosign-key-id:
+        description: "Name of the cosign key target in the list (keys/<id>.pub)."
+        type: string
+        default: cosign-1
+    secrets:
+      I3CM_COSIGN_KEY:
+        required: false
+      I3CM_COSIGN_PASSWORD:
+        required: false
+      I3CM_SIGNING_KEY:
+        required: false
+      I3CM_REGISTRY_TOKEN:
+        description: "Token with contents and pull-request write access to registry-repository (not yet provisioned)."
+        required: false
+    outputs:
+      image-ref:
+        description: "The published image by digest."
+        value: ${{ jobs.image-push.outputs.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  # Checks the tag, the tagged commit and the binding of names to this repository. No secrets.
+  gate:
+    name: gate
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - id: gate
+        env:
+          KIND: ${{ inputs.kind }}
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          PACKAGE_SHA: ${{ inputs.package-sha256 }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_SHA: ${{ inputs.image-sha256 }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          case "$KIND" in rust-workspace|module|image) ;; *) fail "unknown kind '$KIND'" ;; esac
+          printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+            || fail "tag $GITHUB_REF_NAME is not v<major>.<minor>.<patch>[-<pre>]"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          # only commits on the default branch are released
+          [ -n "$DEFAULT_BRANCH" ] || fail "default branch unknown"
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH" \
+            || fail "tagged commit $GITHUB_SHA is not on $DEFAULT_BRANCH"
+          repo="${GITHUB_REPOSITORY#*/}"
+          # Names a repository may publish. This list lives here, not in the calling repository.
+          case "$repo" in
+            i3cm-example-module) modules="example"; images="" ;;
+            i3cm-drones)         modules="";        images="i3cm-drone i3cm-runner" ;;
+            i3cm-base)           modules="";        images="i3cm-base i3cm-kernel" ;;
+            *)                   modules="${repo#i3cm-}"; images="$repo" ;;
+          esac
+          if [ "$KIND" = module ]; then
+            [ -n "$PACKAGE_SHA" ] || fail "module release without package-sha256"
+            printf '%s' "$PACKAGE_NAME" | grep -Eq '^[a-z][a-z0-9-]{0,63}$' || fail "package-name '$PACKAGE_NAME' invalid"
+            case " $modules " in *" $PACKAGE_NAME "*) ;; *) fail "$GITHUB_REPOSITORY may not publish module '$PACKAGE_NAME'" ;; esac
+          fi
+          if [ "$KIND" = image ] && [ -z "$IMAGE_SHA" ]; then fail "image release without image-sha256"; fi
+          if [ -n "$IMAGE_SHA" ]; then
+            printf '%s' "$IMAGE_NAME" | grep -Eq '^ghcr\.io/i3cm-org/[a-z0-9][a-z0-9._-]*$' || fail "image-name '$IMAGE_NAME' must be ghcr.io/i3cm-org/<name>"
+            case " $images " in *" ${IMAGE_NAME##*/} "*) ;; *) fail "$GITHUB_REPOSITORY may not publish image '$IMAGE_NAME'" ;; esac
+          fi
+
+  sign-package:
+    name: sign package
+    needs: gate
+    if: inputs.package-sha256 != ''
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      sha256: ${{ steps.sign.outputs.sha256 }}
+      artifact: ${{ steps.sign.outputs.artifact }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.package-artifact }}
+          path: pkg
+      - name: Verify checksum and binding of the build output
+        env:
+          WANT: ${{ inputs.package-sha256 }}
+          NAME: ${{ inputs.package-name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        working-directory: pkg
+        run: |
+          echo "$WANT  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          for f in * .[!.]*; do
+            [ -e "$f" ] && [ "$f" != SHA256SUMS ] || continue
+            grep -qxF "$f" <(cut -d' ' -f3- SHA256SUMS) || { echo "::error::file not in SHA256SUMS: $f"; exit 1; }
+          done
+          pkg="$NAME-$VERSION.tar.gz"
+          [ -f "$pkg" ] && [ -f "$NAME-$VERSION.json" ] || { echo "::error::expected $pkg and $NAME-$VERSION.json"; exit 1; }
+          [ "$(find . -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 1 ] || { echo "::error::more than one package"; exit 1; }
+          # name and version inside the package and its registry entry
+          python3 - "$pkg" "$NAME" "$VERSION" <<'EOF'
+          import json, sys, tarfile
+          pkg, name, version = sys.argv[1:]
+          entry = json.load(open(pkg[:-7] + ".json"))
+          assert entry["name"] == name and entry["version"] == version and entry["file"] == pkg, f"registry entry {entry} does not match {name} {version}"
+          with tarfile.open(pkg, "r:gz") as t:
+              mods = json.load(t.extractfile("module.json"))["modules"]
+          assert len(mods) == 1 and mods[0]["name"] == name, f"module.json names {[m['name'] for m in mods]}, expected {name}"
+          print(f"package {pkg}: name and version match")
+          EOF
+      - name: Sign
+        id: sign
+        env:
+          I3CM_SIGNING_KEY: ${{ secrets.I3CM_SIGNING_KEY }}
+          WANT_PUB: ${{ inputs.signing-public-key }}
+          NAME: ${{ inputs.package-name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        working-directory: pkg
+        run: |
+          [ -n "$I3CM_SIGNING_KEY" ] || { echo "::error::I3CM_SIGNING_KEY is not available (environment release)"; exit 1; }
+          # the format of pack.mjs: ed25519 over the 32 bytes of the package's SHA-256, written as hex
+          node - "$NAME-$VERSION.tar.gz" "$WANT_PUB" <<'EOF'
+          const crypto = require("node:crypto"), fs = require("node:fs");
+          const [file, wantPub] = process.argv.slice(2);
+          const digest = crypto.createHash("sha256").update(fs.readFileSync(file)).digest();
+          const entry = JSON.parse(fs.readFileSync(file.replace(/\.tar\.gz$/, ".json"), "utf8"));
+          if (entry.sha256 !== digest.toString("hex")) throw new Error("registry entry does not match the package");
+          const key = crypto.createPrivateKey(process.env.I3CM_SIGNING_KEY);
+          const sig = crypto.sign(null, digest, key);
+          const expected = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(wantPub, "hex")]), format: "der", type: "spki" });
+          if (!crypto.verify(null, digest, expected, sig)) throw new Error("signature does not verify with the expected public key " + wantPub);
+          fs.writeFileSync(file + ".sig", sig.toString("hex") + "\n");
+          console.log("signed " + file + " (sha256 " + digest.toString("hex") + ")");
+          EOF
+          sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
+          cat SHA256SUMS
+          echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=i3cm-package-signed-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.sign.outputs.artifact }}
+          path: pkg
+          if-no-files-found: error
+          retention-days: 7
+
+  # Handles the archive from the build; holds no signing key.
+  image-push:
+    name: push image
+    needs: gate
+    if: inputs.image-sha256 != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ref: ${{ steps.push.outputs.ref }}
+      platforms: ${{ steps.push.outputs.platforms }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.image-artifact }}
+          path: ${{ runner.temp }}/img
+      - name: Verify checksum and binding of the build output
+        env:
+          WANT: ${{ inputs.image-sha256 }}
+          WANT_DIGEST: ${{ inputs.image-digest }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+        working-directory: ${{ runner.temp }}/img
+        run: |
+          echo "$WANT  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          test "$(cat image-digest)" = "$WANT_DIGEST" || { echo "::error::digest differs from the build job's output"; exit 1; }
+          test "$(cat image-name)" = "$IMAGE_NAME" || { echo "::error::artifact names image $(cat image-name), expected $IMAGE_NAME"; exit 1; }
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the archive unchanged
+        id: push
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          WANT_DIGEST: ${{ inputs.image-digest }}
+        working-directory: ${{ runner.temp }}/img
+        run: |
+          dest="docker://$IMAGE_NAME:$GITHUB_REF_NAME"
+          # a published tag is never moved; the same digest again (re-run) is accepted
+          if existing=$(skopeo inspect --no-tags --format '{{.Digest}}' "$dest" 2>/dev/null); then
+            [ "$existing" = "$WANT_DIGEST" ] || { echo "::error::$IMAGE_NAME:$GITHUB_REF_NAME exists with digest $existing"; exit 1; }
+            echo "tag exists with the same digest, not pushing again"
+          else
+            skopeo copy --all --preserve-digests --digestfile pushed-digest oci-archive:image.oci.tar "$dest"
+            test "$(cat pushed-digest)" = "$WANT_DIGEST" || { echo "::error::registry digest $(cat pushed-digest), expected $WANT_DIGEST"; exit 1; }
+          fi
+          platforms=$(skopeo inspect --raw "docker://$IMAGE_NAME@$WANT_DIGEST" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(json.dumps(sorted(p["platform"]["os"]+"/"+p["platform"]["architecture"] for p in m.get("manifests",[]) if "platform" in p)))')
+          echo "ref=$IMAGE_NAME@$WANT_DIGEST" >> "$GITHUB_OUTPUT"
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+          echo "pushed $IMAGE_NAME@$WANT_DIGEST ($GITHUB_REF_NAME)" >> "$GITHUB_STEP_SUMMARY"
+
+  # Signs by digest only; never sees the archive. cosign needs write access to ghcr to store the
+  # signature next to the image: the login is its own step (credential in the docker config), the
+  # key is only in the env of the signing step.
+  image-sign:
+    name: sign image
+    needs: [gate, image-push]
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: ${{ inputs.cosign-public-key }}
+          sparse-checkout-cone-mode: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # cosign v2 on purpose: its signature lies under the tag sha256-<digest>.sig, where
+      # i3cm-start looks for it; cosign v3 stores it elsewhere.
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: v2.6.6
+      - name: Sign by digest
+        env:
+          I3CM_COSIGN_KEY: ${{ secrets.I3CM_COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.I3CM_COSIGN_PASSWORD }}
+          REF: ${{ needs.image-push.outputs.ref }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          WANT_DIGEST: ${{ inputs.image-digest }}
+        run: |
+          [ -n "$I3CM_COSIGN_KEY" ] || { echo "::error::I3CM_COSIGN_KEY is not available (environment release)"; exit 1; }
+          [ -n "$COSIGN_PASSWORD" ] || { echo "::error::I3CM_COSIGN_PASSWORD is not available (environment release)"; exit 1; }
+          [ "$REF" = "$IMAGE_NAME@$WANT_DIGEST" ] || { echo "::error::refusing to sign $REF"; exit 1; }
+          cosign sign --yes --key env://I3CM_COSIGN_KEY --tlog-upload=false "$REF"
+      - name: Verify
+        env:
+          REF: ${{ needs.image-push.outputs.ref }}
+          PUBKEY: ${{ inputs.cosign-public-key }}
+        run: |
+          cosign verify --key "$PUBKEY" --insecure-ignore-tlog=true "$REF" > /dev/null
+          echo "signed and verified $REF" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: publish release files
+    needs: [gate, sign-package, image-push, image-sign]
+    if: >-
+      always() && needs.gate.result == 'success' &&
+      (needs.sign-package.result == 'success' || needs.sign-package.result == 'skipped') &&
+      (needs.image-sign.result == 'success' || needs.image-sign.result == 'skipped') &&
+      (inputs.package-sha256 != '' || inputs.dist-sha256 != '' || inputs.image-sha256 != '')
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Signed package
+        if: inputs.package-sha256 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.sign-package.outputs.artifact }}
+          path: out/package
+      - name: Release files
+        if: inputs.dist-sha256 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.dist-artifact }}
+          path: out/dist
+      - name: Verify checksums
+        env:
+          SIGNED_SHA: ${{ needs.sign-package.outputs.sha256 }}
+          DIST_SHA: ${{ inputs.dist-sha256 }}
+        run: |
+          if [ -d out/package ]; then (cd out/package && echo "$SIGNED_SHA  SHA256SUMS" | sha256sum -c - && sha256sum -c SHA256SUMS); fi
+          if [ -d out/dist ]; then (cd out/dist && echo "$DIST_SHA  SHA256SUMS" | sha256sum -c - && sha256sum -c SHA256SUMS); fi
+      - name: Release of the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_REF: ${{ needs.image-push.outputs.ref }}
+        run: |
+          files=()
+          [ -d out/package ] && for f in out/package/*; do [ "$(basename "$f")" = SHA256SUMS ] || files+=("$f"); done
+          [ -d out/dist ] && for f in out/dist/*; do [ "$(basename "$f")" = SHA256SUMS ] || files+=("$f"); done
+          notes="Release $GITHUB_REF_NAME"
+          [ -n "$IMAGE_REF" ] && notes="$notes"$'\n\n'"Image: \`$IMAGE_REF\` (cosign-signed)"
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            [ "${#files[@]}" -eq 0 ] || gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes"
+          fi
+      - name: Upload package to the registry
+        if: inputs.package-sha256 != ''
+        env:
+          GH_TOKEN: ${{ secrets.I3CM_REGISTRY_TOKEN }}
+          REGISTRY: ${{ inputs.registry-repository }}
+          NAME: ${{ inputs.package-name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        working-directory: out/package
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::notice::I3CM_REGISTRY_TOKEN not available: package not uploaded to $REGISTRY"; exit 0; }
+          tag="$NAME-$VERSION"; pkg="$tag.tar.gz"
+          if gh release view "$tag" -R "$REGISTRY" > /dev/null 2>&1; then
+            echo "::error::$REGISTRY already has a release $tag; published packages are never replaced"; exit 1
+          fi
+          gh release create "$tag" "$pkg" "$pkg.sig" "$tag.json" -R "$REGISTRY" --title "$tag" \
+            --notes "Signed module package from $GITHUB_REPOSITORY $GITHUB_REF_NAME"
+
+  # Placeholder until the signed list exists: proposes the entries (spec of i3cm-registry,
+  # entries/) as a pull request; the registry's own workflow checks and signs them. Skipped
+  # unless tuf-entry is true; does nothing while I3CM_REGISTRY_TOKEN is missing.
+  list-entry:
+    name: propose list entry (gated)
+    needs: [gate, sign-package, publish, image-push]
+    if: always() && inputs.tuf-entry && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Token available?
+        id: token
+        env:
+          HAS_TOKEN: ${{ secrets.I3CM_REGISTRY_TOKEN != '' }}
+        run: |
+          echo "present=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+          [ "$HAS_TOKEN" = true ] || echo "::notice::I3CM_REGISTRY_TOKEN not available: no list entry proposed"
+      - name: Signed package
+        if: steps.token.outputs.present == 'true' && inputs.package-sha256 != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.sign-package.outputs.artifact }}
+          path: pkg
+      - name: Write entries
+        if: steps.token.outputs.present == 'true'
+        env:
+          REGISTRY: ${{ inputs.registry-repository }}
+          SERVER: ${{ github.server_url }}
+          IMAGE_REF: ${{ needs.image-push.outputs.ref }}
+          PLATFORMS: ${{ needs.image-push.outputs.platforms }}
+          ROLES: ${{ inputs.image-roles }}
+          COSIGN_KEY_ID: ${{ inputs.cosign-key-id }}
+          NAME: ${{ inputs.package-name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          mkdir -p entries
+          python3 - <<'EOF'
+          import hashlib, json, os, pathlib
+          env = os.environ
+          version = env["VERSION"]
+          out = pathlib.Path("entries")
+          def write(rel, obj):
+              p = out / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(json.dumps(obj, indent=1) + "\n")
+              print(p)
+          def ref(base, f):
+              b = pathlib.Path("pkg", f).read_bytes()
+              return {"url": f"{base}/{f}", "sha256": hashlib.sha256(b).hexdigest(), "length": len(b)}
+          if pathlib.Path("pkg").is_dir():
+              name = env["NAME"]
+              e = json.loads(pathlib.Path("pkg", f"{name}-{version}.json").read_text())
+              base = f'{env["SERVER"]}/{env["REGISTRY"]}/releases/download/{name}-{version}'
+              f = f"{name}-{version}.tar.gz"
+              write(f"modules/{name}/{version}.json", {
+                  "format": 1, "kind": "module", "name": name, "version": version,
+                  "package": ref(base, f), "sig": ref(base, f + ".sig"),
+                  "requires": e.get("requires", []), "withdrawn": False})
+          if env.get("IMAGE_REF"):
+              name, digest = env["IMAGE_REF"].split("@", 1)
+              roles = json.loads(env["ROLES"])
+              if roles:
+                  entry = {"format": 1, "kind": "image", "name": name, "version": version, "digest": digest,
+                           "roles": roles, "source": "own", "cosignKey": env["COSIGN_KEY_ID"], "withdrawn": False}
+                  if env.get("PLATFORMS") and json.loads(env["PLATFORMS"]):
+                      entry["platforms"] = json.loads(env["PLATFORMS"])
+                  write(f"images/{name}/{version}.json", entry)
+              else:
+                  print("::warning::image-roles is empty: no image entry")
+          EOF
+      - name: Open pull request in the registry
+        if: steps.token.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.I3CM_REGISTRY_TOKEN }}
+          REGISTRY: ${{ inputs.registry-repository }}
+        run: |
+          [ -n "$(find entries -type f)" ] || { echo "nothing to propose"; exit 0; }
+          branch="entries/${GITHUB_REPOSITORY#*/}-$GITHUB_REF_NAME"
+          gh auth setup-git
+          git clone --depth 1 "https://github.com/$REGISTRY" registry
+          mkdir -p registry/entries && cp -r entries/. registry/entries/
+          cd registry
+          git config user.name "i3cm-release"
+          git config user.email "i3cm-release@users.noreply.github.com"
+          git switch -c "$branch"
+          git add entries
+          git commit -m "entries: $GITHUB_REPOSITORY $GITHUB_REF_NAME"
+          git push origin "$branch"
+          gh pr create -R "$REGISTRY" --head "$branch" --title "entries: $GITHUB_REPOSITORY $GITHUB_REF_NAME" \
+            --body "Proposed by the release of $GITHUB_REPOSITORY $GITHUB_REF_NAME (run $GITHUB_RUN_ID)."

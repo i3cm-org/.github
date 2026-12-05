@@ -1,0 +1,509 @@
+# Reusable CI for every push of an i3cm-org repository: lint, typecat, clippy, build, test.
+# On a version tag it also produces the release artifacts (module package, extra dist files,
+# container image as OCI archive) and hands them to release.yml through the run's artifacts,
+# together with a checksum of each, so the release jobs never rebuild.
+#
+# Runner selection: branch pushes of private repositories build on the organisation's
+# self-hosted runners (label `rustcompile`). GitHub-hosted runners are used for public
+# repositories (input `public`, or the repository itself being public), pull requests from forks,
+# runs started by bots, and tag runs, so that what gets signed is built on a fresh VM (input
+# `tag-runner`). This workflow never receives secrets.
+name: push
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: "rust-workspace | module | image"
+        type: string
+        required: true
+      public:
+        description: "The calling repository is public: never use the self-hosted runners."
+        type: boolean
+        default: false
+      tag-runner:
+        description: "Runner for tag builds (release artifacts): github (default) or rustcompile. rustcompile accepts that whoever controls that host gets its binaries signed."
+        type: string
+        default: github
+      rust-toolchain:
+        description: "Rust toolchain for rustup (stable, 1.90.0, nightly-2026-11-01 ...)."
+        type: string
+        default: stable
+      rust-targets:
+        description: "Additional rustup targets, comma-separated (module adds wasm32-wasip2)."
+        type: string
+        default: ""
+      cargo-dir:
+        description: "Directory of the Cargo workspace (default: ops for module, . otherwise)."
+        type: string
+        default: ""
+      submodules:
+        description: "Check out submodules (false | true | recursive)."
+        type: string
+        default: "false"
+      fmt:
+        description: "Run cargo fmt --check (part of lint)."
+        type: boolean
+        default: true
+      lint:
+        description: "Run the lint step (cargo fmt if fmt, then lint-command)."
+        type: boolean
+        default: true
+      lint-command:
+        description: "Extra lint command, run from the repository root (e.g. node tools/doccheck.mjs)."
+        type: string
+        default: ""
+      clippy:
+        description: "Run cargo clippy."
+        type: boolean
+        default: true
+      clippy-args:
+        description: "Arguments after cargo clippy --locked."
+        type: string
+        default: "--workspace --all-targets -- -D warnings"
+      typecat:
+        description: "Run typecat (module: typecat check against the kernel; rust-workspace: typecat-command)."
+        type: boolean
+        default: false
+      typecat-command:
+        description: "Typecat command for a rust-workspace, run from the repository root."
+        type: string
+        default: "(cd tools/typecat && npm ci --no-audit --no-fund && npm test) && node tools/typecat/typecat.mjs types --out catalog.json"
+      build-command:
+        description: "Overrides the build command (run in cargo-dir)."
+        type: string
+        default: ""
+      test-command:
+        description: "Overrides the test command (run in cargo-dir)."
+        type: string
+        default: ""
+      version-package:
+        description: "On a tag v<x>, require this Cargo package to have version <x> (module: any package of the workspace if empty)."
+        type: string
+        default: ""
+      node-version:
+        description: "Node.js version for typecat and pack.mjs."
+        type: string
+        default: "22"
+      kernel-repository:
+        description: "Repository with tools/typecat and types/ (module only)."
+        type: string
+        default: i3cm-org/i3cm-base
+      kernel-ref:
+        description: "Ref of kernel-repository (pin a tag for reproducible packages)."
+        type: string
+        default: main
+      module-deps:
+        description: "Packages of required modules, one per line: <https URL of name-version.tar.gz> <sha256>."
+        type: string
+        default: ""
+      module-wasm:
+        description: "File name of the component in <target>/wasm32-wasip2/release/ (default: the only *.wasm there)."
+        type: string
+        default: ""
+      dist-command:
+        description: "rust-workspace, on tags only: command that writes release files into dist/ (e.g. make wit-package)."
+        type: string
+        default: ""
+      image-name:
+        description: "Image without tag, e.g. ghcr.io/i3cm-org/i3cm-base; empty = no image."
+        type: string
+        default: ""
+      dockerfile:
+        description: "Dockerfile or Containerfile of the image."
+        type: string
+        default: deploy/Dockerfile
+      image-context:
+        description: "Build context of the image."
+        type: string
+        default: "."
+      image-platforms:
+        description: "Platforms of the image, comma-separated."
+        type: string
+        default: linux/amd64
+      image-build-args:
+        description: "Build arguments, one KEY=VALUE per line."
+        type: string
+        default: ""
+      image-prepare-command:
+        description: "Command run before the image build (e.g. to place prebuilt binaries)."
+        type: string
+        default: ""
+      image-on-push:
+        description: "Also build the image (without publishing) on branch pushes, not only on tags."
+        type: boolean
+        default: false
+      target-max-gb:
+        description: "Self-hosted: drop the persistent cargo target directory when it grows beyond this size."
+        type: number
+        default: 40
+      timeout-minutes:
+        description: "Timeout of each job."
+        type: number
+        default: 60
+    outputs:
+      package-sha256:
+        description: "SHA-256 of SHA256SUMS of the artifact i3cm-package (tags, module)."
+        value: ${{ jobs.checks.outputs.package-sha256 }}
+      package-artifact:
+        description: "Name of the package artifact of this run."
+        value: ${{ jobs.checks.outputs.package-artifact }}
+      dist-sha256:
+        description: "SHA-256 of SHA256SUMS of the artifact i3cm-dist (tags, dist-command)."
+        value: ${{ jobs.checks.outputs.dist-sha256 }}
+      dist-artifact:
+        description: "Name of the dist artifact of this run."
+        value: ${{ jobs.checks.outputs.dist-artifact }}
+      image-artifact:
+        description: "Name of the image artifact of this run."
+        value: ${{ jobs.image.outputs.image-artifact }}
+      image-sha256:
+        description: "SHA-256 of SHA256SUMS of the artifact i3cm-image (tags, image-name)."
+        value: ${{ jobs.image.outputs.image-sha256 }}
+      image-digest:
+        description: "Digest of the image in the OCI archive (sha256:...)."
+        value: ${{ jobs.image.outputs.image-digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: checks
+    # rustcompile only for branch runs of private repositories: never public repositories, fork
+    # PRs, bots, or (unless tag-runner is rustcompile) tags
+    runs-on: ${{ fromJSON((github.event.repository.private == true && !inputs.public && !endsWith(github.actor, '[bot]') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && (github.ref_type != 'tag' || inputs.tag-runner == 'rustcompile')) && '["self-hosted","rustcompile"]' || '"ubuntu-latest"') }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    concurrency:
+      group: i3cm-checks-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
+    outputs:
+      package-sha256: ${{ steps.package.outputs.sha256 }}
+      package-artifact: ${{ steps.package.outputs.artifact }}
+      dist-sha256: ${{ steps.dist.outputs.sha256 }}
+      dist-artifact: ${{ steps.dist.outputs.artifact }}
+    env:
+      KIND: ${{ inputs.kind }}
+      RUSTUP_TOOLCHAIN: ${{ inputs.rust-toolchain }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check inputs
+        env:
+          PUBLIC: ${{ inputs.public }}
+          PRIVATE: ${{ github.event.repository.private }}
+          TAG_RUNNER: ${{ inputs.tag-runner }}
+        run: |
+          case "$KIND" in rust-workspace|module|image) ;; *) echo "::error::kind must be rust-workspace, module or image, not '$KIND'"; exit 1 ;; esac
+          case "$TAG_RUNNER" in github|rustcompile) ;; *) echo "::error::tag-runner must be github or rustcompile"; exit 1 ;; esac
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::tag $GITHUB_REF_NAME is not v<major>.<minor>.<patch>[-<pre>]"; exit 1; }
+            [ "$RUNNER_ENVIRONMENT" = github-hosted ] || echo "::warning::tag build on a self-hosted runner (tag-runner: rustcompile): the signature vouches for that host"
+          fi
+          if [ "$PUBLIC" = "false" ] && [ "$PRIVATE" != "true" ]; then
+            echo "::warning::repository is public but input public is false; building on GitHub-hosted runners"
+          fi
+          echo "runner: $RUNNER_NAME ($RUNNER_ENVIRONMENT)"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: ${{ inputs.submodules }}
+
+      - name: Cargo directory and target directory
+        if: inputs.kind != 'image'
+        env:
+          CARGO_DIR_IN: ${{ inputs.cargo-dir }}
+          TOOLCHAIN: ${{ inputs.rust-toolchain }}
+          MAX_GB: ${{ inputs.target-max-gb }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          dir="$CARGO_DIR_IN"
+          if [ -z "$dir" ]; then if [ "$KIND" = module ]; then dir=ops; else dir=.; fi; fi
+          echo "CARGO_DIR=$dir" >> "$GITHUB_ENV"
+          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            if [ "$REF_TYPE" = tag ]; then
+              # opt-in tag build on rustcompile: empty target, cargo and rustup homes
+              target="$RUNNER_TEMP/cargo-target"; homes="$RUNNER_TEMP/rust-home"
+              rm -rf "$target" "$homes"
+            else
+              # one target per runner, repository and toolchain; cargo and rustup homes per runner
+              # and repository: nothing is shared across repositories
+              safe_tc=$(printf '%s' "$TOOLCHAIN" | tr -c 'A-Za-z0-9._-' '_')
+              target="$HOME/.cache/i3cm-ci/target/$RUNNER_NAME/$GITHUB_REPOSITORY/$safe_tc"
+              homes="$HOME/.cache/i3cm-ci/home/$RUNNER_NAME/$GITHUB_REPOSITORY"
+              if [ -d "$target" ]; then
+                mb=$(du -sm "$target" | cut -f1)
+                if [ "$mb" -gt $((MAX_GB * 1024)) ]; then echo "target directory ${mb} MB, removing"; rm -rf "$target"; fi
+              fi
+            fi
+            mkdir -p "$target" "$homes/cargo/bin" "$homes/rustup"
+            {
+              echo "CARGO_TARGET_DIR=$target"
+              echo "CARGO_HOME=$homes/cargo"
+              echo "RUSTUP_HOME=$homes/rustup"
+            } >> "$GITHUB_ENV"
+            echo "$homes/cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Rust toolchain
+        if: inputs.kind != 'image'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: ${{ inputs.rust-toolchain }}
+          targets: ${{ inputs.kind == 'module' && format('wasm32-wasip2,{0}', inputs.rust-targets) || inputs.rust-targets }}
+          components: clippy, rustfmt
+
+      # GitHub-hosted only; never restored for tag builds (no cache poisoning of releases)
+      - name: Cargo cache
+        if: inputs.kind != 'image' && runner.environment == 'github-hosted' && github.ref_type != 'tag'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ inputs.cargo-dir != '' && inputs.cargo-dir || (inputs.kind == 'module' && 'ops' || '.') }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      - name: Node.js
+        if: inputs.typecat || inputs.kind == 'module'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      # the kernel repository is public: read without any extra token
+      - name: Kernel tools (typecat, pack.mjs)
+        id: kernel
+        if: inputs.kind == 'module'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.kernel-repository }}
+          ref: ${{ inputs.kernel-ref }}
+          path: .i3cm-kernel
+          persist-credentials: false
+
+      - name: Kernel checkout failed
+        if: inputs.kind == 'module' && steps.kernel.outcome != 'success'
+        env:
+          KERNEL: ${{ inputs.kernel-repository }}
+          KERNEL_REF: ${{ inputs.kernel-ref }}
+        run: |
+          echo "::error::could not check out $KERNEL at '$KERNEL_REF' (typecat and pack.mjs come from there): the repository must be public and the ref must exist"
+          exit 1
+
+      - name: Install typecat and fetch required modules
+        if: inputs.kind == 'module'
+        env:
+          DEPS: ${{ inputs.module-deps }}
+        run: |
+          (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
+          mkdir -p "$RUNNER_TEMP/deps"
+          : > "$RUNNER_TEMP/module-args"
+          printf '%s\n' "$DEPS" | while read -r url sum; do
+            [ -n "$url" ] || continue
+            case "$url" in https://*) ;; *) echo "::error::module-deps: https URL expected"; exit 1 ;; esac
+            printf '%s' "$sum" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::module-deps: sha256 missing for $url"; exit 1; }
+            f="$RUNNER_TEMP/deps/$(basename "$url")"
+            curl -fsSL --proto '=https' -o "$f" "$url"
+            echo "$sum  $f" | sha256sum -c -
+            printf '%s\n' "$f" >> "$RUNNER_TEMP/module-args"
+          done
+
+      - name: Lint
+        if: inputs.lint
+        env:
+          FMT: ${{ inputs.fmt }}
+          LINT_COMMAND: ${{ inputs.lint-command }}
+        run: |
+          if [ "$KIND" != image ] && [ "$FMT" = true ]; then (cd "$CARGO_DIR" && cargo fmt --all --check); fi
+          if [ -n "$LINT_COMMAND" ]; then eval "$LINT_COMMAND"; fi
+
+      - name: Typecat
+        if: inputs.typecat
+        env:
+          TYPECAT_COMMAND: ${{ inputs.typecat-command }}
+        run: |
+          if [ "$KIND" = module ]; then
+            set --
+            while read -r f; do set -- "$@" --module "$f"; done < "$RUNNER_TEMP/module-args"
+            rc=0
+            node .i3cm-kernel/tools/typecat/typecat.mjs check .i3cm-kernel/types --module . "$@" --server none > "$RUNNER_TEMP/typecat.json" || rc=$?
+            # shellcheck disable=SC2016
+            node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));for(const i of r.issues){const p=i.params&&i.params.file?` ${i.params.file}`:"";console.log(`${i.severity}: ${i.error_id}${p}: ${i.description}`)}console.log(`${r.issues.length} issue(s)`)' "$RUNNER_TEMP/typecat.json"
+            exit $rc
+          else
+            eval "$TYPECAT_COMMAND"
+          fi
+
+      - name: Clippy
+        if: inputs.clippy && inputs.kind != 'image'
+        env:
+          CLIPPY_ARGS: ${{ inputs.clippy-args }}
+        working-directory: ${{ env.CARGO_DIR }}
+        run: eval "cargo clippy --locked $CLIPPY_ARGS"
+
+      - name: Build
+        if: inputs.kind != 'image'
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        working-directory: ${{ env.CARGO_DIR }}
+        run: |
+          if [ -n "$BUILD_COMMAND" ]; then eval "$BUILD_COMMAND"
+          elif [ "$KIND" = module ]; then
+            # no local paths in the component
+            RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$GITHUB_WORKSPACE=/src" \
+              cargo build --locked --release --target wasm32-wasip2
+          else cargo build --locked --workspace
+          fi
+
+      - name: Test
+        if: inputs.kind != 'image'
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        working-directory: ${{ env.CARGO_DIR }}
+        run: |
+          if [ -n "$TEST_COMMAND" ]; then eval "$TEST_COMMAND"; else cargo test --locked --workspace; fi
+
+      - name: Version matches the tag
+        if: github.ref_type == 'tag' && inputs.kind != 'image' && (inputs.version-package != '' || inputs.kind == 'module')
+        env:
+          PKG: ${{ inputs.version-package }}
+        working-directory: ${{ env.CARGO_DIR }}
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/meta.json"
+          v=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); n=sys.argv[2]; vs={p["version"] for p in m["packages"] if not n or p["name"]==n}; print(vs.pop() if len(vs)==1 else "")' "$RUNNER_TEMP/meta.json" "$PKG")
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME but Cargo version '$v'"; exit 1; }
+
+      # The package is packed here, unsigned; release.yml signs these exact bytes.
+      - name: Pack module (unsigned)
+        id: package
+        if: github.ref_type == 'tag' && inputs.kind == 'module'
+        env:
+          WASM_NAME: ${{ inputs.module-wasm }}
+        run: |
+          target=$(cd "$CARGO_DIR" && cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          rel="$target/wasm32-wasip2/release"
+          if [ -n "$WASM_NAME" ]; then wasm="$rel/$WASM_NAME"; else
+            set -- "$rel"/*.wasm
+            [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one .wasm in $rel, set module-wasm"; exit 1; }
+            wasm="$1"
+          fi
+          if grep -aqF "$HOME/" "$wasm"; then echo "::error::component contains local paths"; exit 1; fi
+          set --
+          while read -r f; do set -- "$@" --module "$f"; done < "$RUNNER_TEMP/module-args"
+          out="$RUNNER_TEMP/i3cm-package"
+          rm -rf "$out"
+          env -u I3CM_SIGNING_KEY node .i3cm-kernel/tools/typecat/pack.mjs .i3cm-kernel/types . \
+            --wasm "$wasm" --version "${GITHUB_REF_NAME#v}" --out "$out" "$@"
+          ls "$out"/*.sig >/dev/null 2>&1 && { echo "::error::package unexpectedly signed"; exit 1; }
+          (cd "$out" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          echo "sha256=$(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=i3cm-package-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload package
+        if: steps.package.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.artifact }}
+          path: ${{ runner.temp }}/i3cm-package
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Release files (dist-command)
+        id: dist
+        if: github.ref_type == 'tag' && inputs.kind == 'rust-workspace' && inputs.dist-command != ''
+        env:
+          DIST_COMMAND: ${{ inputs.dist-command }}
+        run: |
+          rm -rf dist
+          eval "$DIST_COMMAND"
+          [ -n "$(ls -A dist 2>/dev/null)" ] || { echo "::error::dist-command wrote nothing into dist/"; exit 1; }
+          (cd dist && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          echo "sha256=$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=i3cm-dist-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release files
+        if: steps.dist.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.dist.outputs.artifact }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    name: image
+    needs: checks
+    if: inputs.image-name != '' && (github.ref_type == 'tag' || inputs.image-on-push)
+    runs-on: ${{ fromJSON((github.event.repository.private == true && !inputs.public && !endsWith(github.actor, '[bot]') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && (github.ref_type != 'tag' || inputs.tag-runner == 'rustcompile')) && '["self-hosted","rustcompile"]' || '"ubuntu-latest"') }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    concurrency:
+      group: i3cm-image-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
+    outputs:
+      image-sha256: ${{ steps.build.outputs.sha256 }}
+      image-digest: ${{ steps.build.outputs.digest }}
+      image-artifact: ${{ steps.build.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: ${{ inputs.submodules }}
+
+      - name: Prepare
+        if: inputs.image-prepare-command != ''
+        env:
+          PREPARE: ${{ inputs.image-prepare-command }}
+        run: eval "$PREPARE"
+
+      - name: QEMU (foreign platforms)
+        if: contains(inputs.image-platforms, 'arm64') || contains(inputs.image-platforms, 's390x') || contains(inputs.image-platforms, 'ppc64le')
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Built into an OCI archive, not pushed: release.yml pushes exactly these bytes.
+      - name: Build image (OCI archive)
+        id: build
+        env:
+          IMAGE: ${{ inputs.image-name }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.image-context }}
+          PLATFORMS: ${{ inputs.image-platforms }}
+          BUILD_ARGS: ${{ inputs.image-build-args }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          set -- --file "$DOCKERFILE" --platform "$PLATFORMS" --provenance=false --sbom=false \
+            --label "org.opencontainers.image.source=$SERVER/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then set -- "$@" --label "org.opencontainers.image.version=$GITHUB_REF_NAME"; fi
+          while IFS= read -r a; do [ -n "$a" ] && set -- "$@" --build-arg "$a"; done <<EOF
+          $BUILD_ARGS
+          EOF
+          printf '%s' "$IMAGE" | grep -Eq '^ghcr\.io/i3cm-org/[a-z0-9][a-z0-9._-]*$' || { echo "::error::image-name must be ghcr.io/i3cm-org/<name>"; exit 1; }
+          out="$RUNNER_TEMP/i3cm-image"
+          rm -rf "$out" && mkdir -p "$out"
+          docker buildx build "$@" --output "type=oci,dest=$out/image.oci.tar" "$CONTEXT"
+          # the descriptor skopeo will push: the image (or index) digest
+          digest=$(tar -xOf "$out/image.oci.tar" index.json | python3 -c 'import json,sys; m=json.load(sys.stdin)["manifests"]; assert len(m)==1, m; print(m[0]["digest"])')
+          printf '%s\n' "$IMAGE" > "$out/image-name"
+          printf '%s\n' "$digest" > "$out/image-digest"
+          (cd "$out" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          {
+            echo "digest=$digest"
+            echo "sha256=$(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)"
+            echo "artifact=i3cm-image-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+          echo "built $IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.build.outputs.artifact }}
+          path: ${{ runner.temp }}/i3cm-image
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

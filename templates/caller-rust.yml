@@ -1,0 +1,70 @@
+# Template: .github/workflows/ci.yml of a Rust workspace (kernel, i3cm-start, drones).
+# Checks every push; on a tag v<x.y.z> additionally builds the image and release files, signs
+# and publishes them. Adjust the values marked "repo:".
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v[0-9]*"]
+  # Public repositories only (fork PRs run on GitHub-hosted runners). Private repositories leave
+  # this out: every branch is pushed and checked anyway.
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    # Before the first tag: pin to a commit SHA of i3cm-org/.github instead of @main.
+    uses: i3cm-org/.github/.github/workflows/push.yml@main
+    with:
+      kind: rust-workspace
+      public: true                       # repo: false for private repositories (rustcompile)
+      # tag builds run on GitHub-hosted runners; "rustcompile" accepts that whoever controls that
+      # host gets its binaries signed
+      tag-runner: github
+      rust-toolchain: stable
+      # repo: kernel (i3cm-base)
+      typecat: true                      # builds catalog.json, which the kernel's tests read
+      lint-command: node tools/doccheck.mjs
+      dist-command: make wit-package     # WIT package as release asset
+      version-package: i3cm-server
+      image-name: ghcr.io/i3cm-org/i3cm-base
+      dockerfile: deploy/Dockerfile
+      image-build-args: |
+        I3CM_REV=${{ github.sha }}
+      # repo: drones instead
+      # rust-targets: x86_64-unknown-linux-musl
+      # version-package: i3cm-runner
+      # image-name: ghcr.io/i3cm-org/i3cm-drone
+      # dockerfile: deploy/Containerfile
+      # image-prepare-command: <build the static binaries into bin/<arch>/>
+      # repo: i3cm-start instead
+      # version-package: <main crate>
+      # image-name: ghcr.io/i3cm-org/i3cm-start
+      # dockerfile: <path of its Containerfile>
+
+  release:
+    needs: ci
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    # Before the first tag: pin to a commit SHA of i3cm-org/.github instead of @main.
+    uses: i3cm-org/.github/.github/workflows/release.yml@main
+    permissions:
+      contents: write
+      packages: write
+    with:
+      kind: rust-workspace
+      dist-sha256: ${{ needs.ci.outputs.dist-sha256 }}
+      dist-artifact: ${{ needs.ci.outputs.dist-artifact }}
+      image-name: ghcr.io/i3cm-org/i3cm-base   # repo: the same as in the ci job
+      image-sha256: ${{ needs.ci.outputs.image-sha256 }}
+      image-digest: ${{ needs.ci.outputs.image-digest }}
+      image-artifact: ${{ needs.ci.outputs.image-artifact }}
+      cosign-public-key: cosign.pub      # repo: drones use deploy/cosign.pub
+      image-roles: '["kernel"]'          # repo: role(s) of the image in the signed list
+      tuf-entry: false                   # until the signed list exists
+    secrets:
+      I3CM_COSIGN_KEY: ${{ secrets.I3CM_COSIGN_KEY }}
+      I3CM_COSIGN_PASSWORD: ${{ secrets.I3CM_COSIGN_PASSWORD }}
+      I3CM_REGISTRY_TOKEN: ${{ secrets.I3CM_REGISTRY_TOKEN }}

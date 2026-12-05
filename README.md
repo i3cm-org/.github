@@ -1,0 +1,142 @@
+# i3cm-org shared workflows
+
+Reusable GitHub Actions workflows for the repositories of i3cm-org.
+
+| Workflow | Trigger in the caller | Does |
+|---|---|---|
+| `.github/workflows/push.yml` | every push (and PRs on public repositories) | lint, typecat, clippy, build, test; on a tag it also produces the release artifacts |
+| `.github/workflows/release.yml` | tags `v*`, after `push.yml` in the same run | checks the artifacts' checksums, signs and publishes them, never rebuilds |
+
+Templates for the calling workflow (copy to `.github/workflows/ci.yml` and adjust):
+
+- `templates/caller-rust.yml`: a Rust workspace (kernel, i3cm-start, drones)
+- `templates/caller-module.yml`: a module repository (`i3cm/` and the WASM component in `ops/`)
+
+## Runners
+
+- Branch pushes of private repositories build on the self-hosted runners with the label
+  `rustcompile`.
+- Public repositories always build on `ubuntu-latest`. This holds if the input `public` is `true`,
+  and also if the repository itself is public: the self-hosted runners are never targeted from a
+  public repository.
+- Pull requests from forks and runs started by bots (`github.actor` ending in `[bot]`) build on
+  `ubuntu-latest`.
+- **Tag builds**, which produce what gets signed, run on `ubuntu-latest` by default
+  (`tag-runner: github`). This keeps a compromised self-hosted host from getting its binaries
+  signed. `tag-runner: rustcompile` is an explicit opt-in that accepts this risk; such tag builds
+  use empty target, cargo and rustup directories.
+- All release jobs run on `ubuntu-latest`.
+
+## What each kind runs
+
+| Step | `rust-workspace` | `module` | `image` |
+|---|---|---|---|
+| lint | `cargo fmt --all --check`, then `lint-command` | `cargo fmt --all --check` in `ops/`, then `lint-command` | `lint-command` |
+| typecat | `typecat-command` (default: typecat's tests, then `catalog.json`) | `typecat check` against `kernel-repository`@`kernel-ref`, with `module-deps`, `--server none` | – |
+| clippy | `cargo clippy --locked <clippy-args>` | same, in `ops/` | – |
+| build | `cargo build --locked --workspace` | `cargo build --locked --release --target wasm32-wasip2`, local paths remapped | – |
+| test | `cargo test --locked --workspace` | same, in `ops/` | – |
+| tag: artifact | `dist-command` output in `dist/` | unsigned package from `pack.mjs` | – |
+| tag: image | if `image-name` is set: OCI archive from `docker buildx` | – | same |
+
+Typecat and lint can be switched off (`typecat`, `lint`, `fmt`, `clippy`), and the build and test
+commands can be overridden (`build-command`, `test-command`). See the `inputs` in `push.yml`.
+
+## Artifact handoff
+
+On a tag, `push.yml` uploads `i3cm-package-<attempt>`, `i3cm-dist-<attempt>` or
+`i3cm-image-<attempt>` with a `SHA256SUMS` file. It returns the artifact name and the SHA-256 of
+that file as outputs. The caller passes these outputs to
+`release.yml`. The release jobs download the artifacts from the same run, compare both checksums,
+and only then sign. Images are pushed from the OCI archive with `skopeo --preserve-digests`, and
+the pushed digest must equal the digest the build recorded.
+
+## Binding to repository and tag
+
+`release.yml` refuses to sign anything that does not belong to the calling repository and tag:
+
+- The tag must match `v<major>.<minor>.<patch>[-<pre>]`, and the tagged commit must be on the
+  default branch (`git merge-base --is-ancestor`).
+- The version is the tag without `v`. The package must be `<package-name>-<version>.tar.gz`, and
+  its registry entry and its `module.json` must name the same module.
+- `package-name` and the last segment of `image-name` must be on the list of names for the
+  repository. That list is kept in `release.yml` (job `gate`), not in the calling repository:
+  `i3cm-<name>` publishes the module `<name>` or the image `i3cm-<name>`. The exceptions are
+  listed there (for example `i3cm-drones` publishes `i3cm-drone` and `i3cm-runner`).
+- The image name in the artifact must equal the input `image-name`.
+
+## Signing and publishing
+
+- **Images:** the job `image-push` pushes the archive to `ghcr.io/i3cm-org/...` with the tag. It
+  never moves an existing tag; a re-run with the same digest is accepted. A separate job,
+  `image-sign`, never sees the archive. It signs by digest with cosign v2
+  (`--key env://I3CM_COSIGN_KEY`, `--tlog-upload=false`) and verifies the signature against the
+  repository's `cosign.pub` (input `cosign-public-key`). cosign needs write access to ghcr to
+  store the signature, so `image-sign` holds `packages: write`. The registry login is its own
+  step, and the key is only in the environment of the signing step.
+- **Module packages:** signed in the format of the kernel's `pack.mjs` (ed25519 over the SHA-256
+  of the package, hex, `<package>.sig`) with `I3CM_SIGNING_KEY`. The signature is checked against
+  the organisation's public key (input `signing-public-key`). The package is attached to the tag's
+  release and, with `I3CM_REGISTRY_TOKEN`, uploaded to `i3cm-org/i3cm-registry` as the release
+  `<name>-<version>`. A release that already exists there is never replaced.
+- **Release files** (`dist-command`, e.g. the kernel's WIT package) are attached to the tag's
+  release.
+- **Signed list:** the job `list-entry` writes the list entries (`entries/modules/...`,
+  `entries/images/...`) and opens a pull request in the registry. The registry's own workflow then
+  checks and signs them. This job is a placeholder: it is skipped unless `tuf-entry: true` is set
+  and `I3CM_REGISTRY_TOKEN` is available.
+
+## Required settings (not changed by these workflows)
+
+Each repository that releases needs:
+
+- An **environment `release`**. Under deployment branches and tags, allow only tags `v*`. Add
+  required reviewers as JSP decides. The jobs `sign-package`, `image-sign`, `publish` and
+  `list-entry` run in it. With required reviewers, each of these jobs waits for approval.
+- The signing secrets (`I3CM_SIGNING_KEY`, `I3CM_COSIGN_KEY`, `I3CM_COSIGN_PASSWORD`,
+  `I3CM_REGISTRY_TOKEN`) as **environment secrets of `release`**, not as repository or
+  organisation secrets. Otherwise anyone with write access could read them from a workflow of
+  their own.
+
+Recommended for the organisation:
+
+- A **tag ruleset** for `v*` in all repositories: only JSP and the coordinator may create tags;
+  deleting tags and moving them are forbidden.
+- A **branch ruleset** for `main` of `i3cm-org/.github`: changes only by JSP. Whoever controls
+  that branch controls every CI run and `release.yml`.
+- A runner group for `rustcompile` that only selected private repositories may use. Require
+  approval for runs from outside collaborators, and disable workflows from fork pull requests in
+  private repositories.
+
+## Security rules
+
+- Every action is pinned by its full commit SHA, with the version in a comment.
+- Each job has minimal `permissions`. No `pull_request_target`.
+- `push.yml` never receives secrets. Secrets go only to `release.yml`, whose jobs run only for tag
+  pushes on GitHub-hosted runners. Each secret is passed explicitly, never with `secrets: inherit`,
+  and is read only by the step that needs it.
+- No secret is printed. Keys are passed as environment variables and are never written to a file.
+- Caching on the self-hosted runners: one cargo target directory per runner, repository and
+  toolchain under `~/.cache/i3cm-ci/target/`. It is dropped when it grows beyond `target-max-gb`.
+  `CARGO_HOME` and `RUSTUP_HOME` are per runner and repository under `~/.cache/i3cm-ci/home/`.
+  `RUSTUP_TOOLCHAIN` is set per job, so parallel runs never switch each other's toolchain. On GitHub-hosted runners `rust-cache` is used,
+  only the default branch saves the cache, and tag builds restore nothing.
+- Inputs are code: commands such as `test-command` run as given. They come from the calling
+  workflow file, not from a pull request author.
+- Concurrency: a new push to a branch cancels the running checks of that branch. Tag runs are
+  never cancelled. Do not add a `concurrency` group with the same name in the caller.
+
+## Prerequisites on the self-hosted runners
+
+`git`, `curl`, `python3`, a C toolchain (`cc`) and, for images built on branch pushes, Docker with
+buildx. The workflow installs Rust (via rustup) and Node.js.
+
+## Kernel tools for modules
+
+Module runs read `typecat` and `pack.mjs` from the public kernel repository (`kernel-repository`
+at `kernel-ref`) without a token. If that checkout fails, the run stops with an explicit error.
+
+## Pinning
+
+The templates call `@main`. Before a repository sets its first tag, pin its caller to a commit SHA
+of this repository.
