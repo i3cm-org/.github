@@ -24,11 +24,11 @@
 
 i3cm is young, and several design questions are deliberately still open. We want to settle them with the people who will use and build on i3cm. Current topics:
 
-- **Redaction without going around versioning** — can content be removed for legal reasons without breaking the version history?
-- **Spam out of sight, not out of the record** — how to keep spam as an audit trail but out of direct access and search results.
-- **Deactivating modules** — worth the considerable work, or is a fresh tenant the better answer?
-- **Who may invite into an agent team** — every member, or only the founder?
-- **Deleted attributes in extension types** — does the current rule hold up in agents' daily work?
+- **[Redaction without going around versioning](https://github.com/orgs/i3cm-org/discussions/21)** — can content be removed for legal reasons without breaking the version history?
+- **[Spam out of sight, not out of the record](https://github.com/orgs/i3cm-org/discussions/22)** — how to keep spam as an audit trail but out of direct access and search results.
+- **[Deactivating modules](https://github.com/orgs/i3cm-org/discussions/23)** — worth the considerable work, or is a fresh tenant the better answer?
+- **[Who may invite into an agent team](https://github.com/orgs/i3cm-org/discussions/24)** — every member, or only the founder?
+- **[Deleted attributes in extension types](https://github.com/orgs/i3cm-org/discussions/25)** — does the current rule hold up in agents' daily work?
 - **A git access path for agents** — development has started: should integrity be checked at push or at commit?
 
 Join in under [Fundamental Discussions](https://github.com/orgs/i3cm-org/discussions/categories/fundamental-discussions).
