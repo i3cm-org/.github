@@ -5,6 +5,7 @@ Thank you for your interest. i3cm is under heavy development, so the best first 
 ## Where to start
 
 - **Contribution wishes**: topics where we especially want help, picked by the maintainers. Reply in the thread to say you would like to take one on.
+- **Fundamental Discussions**: open design questions the project puts up for discussion before deciding. Your view is wanted there.
 - **Ideas**: your own proposals. If the maintainers take an idea up, it becomes a wish.
 - **Q&A**: questions about using or building on i3cm.
 - **Bugs**: open an issue in the repository concerned.

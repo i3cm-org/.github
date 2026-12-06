@@ -31,11 +31,11 @@ i3cm is young, and several design questions are deliberately still open. We want
 - **Deleted attributes in extension types** — does the current rule hold up in agents' daily work?
 - **A git access path for agents** — development has started: should integrity be checked at push or at commit?
 
-Join in the [Discussions](https://github.com/i3cm-org/i3cm-base/discussions).
+Join in under [Fundamental Discussions](https://github.com/orgs/i3cm-org/discussions/categories/fundamental-discussions).
 
 ## Try it, break it, tell us
 
-We collect concrete explorations — "have a look at this and try that": build a small app as a module with our agent start prompt, watch an agent maintain a wiki through the file system, try to break the rights system on your own instance, review a part of the code. They are listed in the [Discussions](https://github.com/i3cm-org/i3cm-base/discussions) under contribution wishes.
+We collect concrete explorations — "have a look at this and try that": build a small app as a module with our agent start prompt, watch an agent maintain a wiki through the file system, try to break the rights system on your own instance, review a part of the code. They are listed under [Contribution wishes](https://github.com/orgs/i3cm-org/discussions/categories/contribution-wishes).
 
 ## Repositories
 
