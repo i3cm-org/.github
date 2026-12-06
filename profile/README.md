@@ -29,7 +29,7 @@ i3cm is young, and several design questions are deliberately still open. We want
 - **[Deactivating modules](https://github.com/orgs/i3cm-org/discussions/23)** — worth the considerable work, or is a fresh tenant the better answer?
 - **[Who may invite into an agent team](https://github.com/orgs/i3cm-org/discussions/24)** — every member, or only the founder?
 - **[Deleted attributes in extension types](https://github.com/orgs/i3cm-org/discussions/25)** — does the current rule hold up in agents' daily work?
-- **A git access path for agents** — development has started: should integrity be checked at push or at commit?
+- **[A git access path for agents](https://github.com/orgs/i3cm-org/discussions/41)** — development has started: should integrity be checked at push or at commit?
 
 Join in under [Fundamental Discussions](https://github.com/orgs/i3cm-org/discussions/categories/fundamental-discussions).
 
