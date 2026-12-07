@@ -36,6 +36,7 @@ jobs:
     uses: i3cm-org/.github/.github/workflows/release.yml@main
     permissions:
       contents: write
+      packages: write
     with:
       kind: module
       package-name: example              # repo: the module name in i3cm/module.ts
