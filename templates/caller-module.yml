@@ -25,6 +25,9 @@ jobs:
       # repo: required modules other than base, as published packages with their SHA-256
       # module-deps: |
       #   https://github.com/i3cm-org/i3cm-registry/releases/download/dms-0.4.3/dms-0.4.3.tar.gz <sha256>
+      # repo: or as directories in the workspace, e.g. a module bundled in the kernel checkout
+      # module-dirs: |
+      #   .i3cm-kernel/deploy/modules/src/dms
       # repo: if the component crate does not build or test on the host
       # test-command: cargo test --locked -p <name>-logic
       # clippy-args: -p <name>-logic --all-targets -- -D warnings

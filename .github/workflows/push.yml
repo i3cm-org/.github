@@ -97,6 +97,10 @@ on:
         description: "Packages of required modules, one per line: <https URL of name-version.tar.gz> <sha256>."
         type: string
         default: ""
+      module-dirs:
+        description: "Directories of required modules, one per line, relative to the workspace; the kernel checkout is .i3cm-kernel (e.g. .i3cm-kernel/deploy/modules/src/dms). For modules without published packages."
+        type: string
+        default: ""
       module-wasm:
         description: "File name of the component in <target>/wasm32-wasip2/release/ (default: the only *.wasm there)."
         type: string
@@ -295,6 +299,7 @@ jobs:
         if: inputs.kind == 'module'
         env:
           DEPS: ${{ inputs.module-deps }}
+          DIRS: ${{ inputs.module-dirs }}
         run: |
           (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
           mkdir -p "$RUNNER_TEMP/deps"
@@ -307,6 +312,12 @@ jobs:
             curl -fsSL --proto '=https' -o "$f" "$url"
             echo "$sum  $f" | sha256sum -c -
             printf '%s\n' "$f" >> "$RUNNER_TEMP/module-args"
+          done
+          printf '%s\n' "$DIRS" | while read -r d; do
+            [ -n "$d" ] || continue
+            case "$d" in /*|..|../*|*/..|*/../*) echo "::error::module-dirs: relative path inside the workspace expected, not '$d'"; exit 1 ;; esac
+            [ -d "$d" ] || { echo "::error::module-dirs: no directory '$d'"; exit 1; }
+            printf '%s\n' "$GITHUB_WORKSPACE/$d" >> "$RUNNER_TEMP/module-args"
           done
 
       - name: Lint

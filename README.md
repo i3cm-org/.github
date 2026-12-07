@@ -32,7 +32,7 @@ Templates for the calling workflow (copy to `.github/workflows/ci.yml` and adjus
 | Step | `rust-workspace` | `module` | `image` |
 |---|---|---|---|
 | lint | `cargo fmt --all --check`, then `lint-command` | `cargo fmt --all --check` in `ops/`, then `lint-command` | `lint-command` |
-| typecat | `typecat-command` (default: typecat's tests, then `catalog.json`) | `typecat check` against `kernel-repository`@`kernel-ref`, with `module-deps`, `--server none` | – |
+| typecat | `typecat-command` (default: typecat's tests, then `catalog.json`) | `typecat check` against `kernel-repository`@`kernel-ref`, with `module-deps` and `module-dirs`, `--server none` | – |
 | clippy | `cargo clippy --locked <clippy-args>` | same, in `ops/` | – |
 | build | `cargo build --locked --workspace` | `cargo build --locked --release --target wasm32-wasip2`, local paths remapped | – |
 | test | `cargo test --locked --workspace` | same, in `ops/` | – |
