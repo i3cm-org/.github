@@ -126,7 +126,7 @@ on:
         type: string
         default: linux/amd64
       image-build-args:
-        description: "Build arguments, one KEY=VALUE per line."
+        description: "Build arguments, one KEY=VALUE per line. With SOURCE_DATE_EPOCH among them, the file times in the layers are set to it too (rewrite-timestamp), so that the same source gives the same digest."
         type: string
         default: ""
       image-prepare-command:
@@ -499,7 +499,13 @@ jobs:
           printf '%s' "$IMAGE" | grep -Eq '^ghcr\.io/i3cm-org/[a-z0-9][a-z0-9._-]*$' || { echo "::error::image-name must be ghcr.io/i3cm-org/<name>"; exit 1; }
           out="$RUNNER_TEMP/i3cm-image"
           rm -rf "$out" && mkdir -p "$out"
-          docker buildx build "$@" --output "type=oci,dest=$out/image.oci.tar" "$CONTEXT"
+          output="type=oci,dest=$out/image.oci.tar"
+          # Repeatable builds: BuildKit takes SOURCE_DATE_EPOCH for the image config and history;
+          # rewrite-timestamp also clamps the file times in the layers to it.
+          if printf '%s\n' "$BUILD_ARGS" | grep -Eq '^[[:space:]]*SOURCE_DATE_EPOCH=[0-9]+[[:space:]]*$'; then
+            output="$output,rewrite-timestamp=true"
+          fi
+          docker buildx build "$@" --output "$output" "$CONTEXT"
           # the descriptor skopeo will push: the image (or index) digest
           digest=$(tar -xOf "$out/image.oci.tar" index.json | python3 -c 'import json,sys; m=json.load(sys.stdin)["manifests"]; assert len(m)==1, m; print(m[0]["digest"])')
           printf '%s\n' "$IMAGE" > "$out/image-name"
