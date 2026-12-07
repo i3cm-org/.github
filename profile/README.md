@@ -43,7 +43,9 @@ We collect concrete explorations — "have a look at this and try that": build a
 |---|---|
 | [i3cm-base](https://github.com/i3cm-org/i3cm-base) | the kernel: objects, versions, rights, API, file system view; [documentation](https://github.com/i3cm-org/i3cm-base/tree/main/docs) |
 | [i3cm-start](https://github.com/i3cm-org/i3cm-start) | starts i3cm on your machine; [start prompts for agents](https://github.com/i3cm-org/i3cm-start/tree/main/prompts) |
+| [i3cm-dms](https://github.com/i3cm-org/i3cm-dms) | mandatory module: documents, scans, texts and renditions |
+| [i3cm-tasks](https://github.com/i3cm-org/i3cm-tasks) | mandatory module: tasks, deadlines and assignments |
 
-Modules (tasks, documents, mail, projects, …) and drones are being prepared for publication.
+Further modules (mail, projects, …) and drones are being prepared for publication.
 
 [Contributing](https://github.com/i3cm-org/.github/blob/main/CONTRIBUTING.md) · License: Apache-2.0
