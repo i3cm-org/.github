@@ -102,7 +102,7 @@ on:
         type: string
         default: ""
       module-wasm:
-        description: "File name of the component in <target>/wasm32-wasip2/release/ (default: the only *.wasm there)."
+        description: "File name of the component in <target>/wasm32-wasip2/release/ (default: the only *.wasm there). 'none' for a module without a component (pages and types only): it is packed without WASM, and the tag alone gives its version."
         type: string
         default: ""
       dist-command:
@@ -376,7 +376,7 @@ jobs:
           if [ -n "$TEST_COMMAND" ]; then eval "$TEST_COMMAND"; else cargo test --locked --workspace; fi
 
       - name: Version matches the tag
-        if: github.ref_type == 'tag' && inputs.kind != 'image' && (inputs.version-package != '' || inputs.kind == 'module')
+        if: github.ref_type == 'tag' && inputs.kind != 'image' && (inputs.version-package != '' || (inputs.kind == 'module' && inputs.module-wasm != 'none'))
         env:
           PKG: ${{ inputs.version-package }}
         working-directory: ${{ env.CARGO_DIR }}
@@ -392,6 +392,8 @@ jobs:
         env:
           WASM_NAME: ${{ inputs.module-wasm }}
         run: |
+          set --
+          if [ "$WASM_NAME" = none ]; then wasm=""; else
           target=$(cd "$CARGO_DIR" && cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           rel="$target/wasm32-wasip2/release"
           if [ -n "$WASM_NAME" ]; then wasm="$rel/$WASM_NAME"; else
@@ -400,12 +402,13 @@ jobs:
             wasm="$1"
           fi
           if grep -aqF "$HOME/" "$wasm"; then echo "::error::component contains local paths"; exit 1; fi
-          set --
+          set -- --wasm "$wasm"
+          fi
           while read -r f; do set -- "$@" --module "$f"; done < "$RUNNER_TEMP/module-args"
           out="$RUNNER_TEMP/i3cm-package"
           rm -rf "$out"
           env -u I3CM_SIGNING_KEY node .i3cm-kernel/tools/typecat/pack.mjs .i3cm-kernel/types . \
-            --wasm "$wasm" --version "${GITHUB_REF_NAME#v}" --out "$out" "$@"
+            --version "${GITHUB_REF_NAME#v}" --out "$out" "$@"
           ls "$out"/*.sig >/dev/null 2>&1 && { echo "::error::package unexpectedly signed"; exit 1; }
           (cd "$out" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           echo "sha256=$(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
