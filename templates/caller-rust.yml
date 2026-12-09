@@ -30,7 +30,7 @@ jobs:
       lint-command: node tools/doccheck.mjs
       dist-command: make wit-package     # WIT package as release asset
       version-package: i3cm-server
-      image-name: ghcr.io/i3cm-org/i3cm-base
+      image-name: ghcr.io/i3cm-org/i3cm-kernel  # repo: the kernel's UI image is a second call (kind: image)
       dockerfile: deploy/Dockerfile
       image-build-args: |
         I3CM_REV=${{ github.sha }}
@@ -57,7 +57,7 @@ jobs:
       kind: rust-workspace
       dist-sha256: ${{ needs.ci.outputs.dist-sha256 }}
       dist-artifact: ${{ needs.ci.outputs.dist-artifact }}
-      image-name: ghcr.io/i3cm-org/i3cm-base   # repo: the same as in the ci job
+      image-name: ghcr.io/i3cm-org/i3cm-kernel   # repo: the same as in the ci job
       image-sha256: ${{ needs.ci.outputs.image-sha256 }}
       image-digest: ${{ needs.ci.outputs.image-digest }}
       image-artifact: ${{ needs.ci.outputs.image-artifact }}

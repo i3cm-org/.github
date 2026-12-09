@@ -180,8 +180,10 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read
+    # kind and image name in the group: a caller may call this workflow more than once in a run
+    # (one image each) without the calls cancelling each other
     concurrency:
-      group: i3cm-checks-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+      group: i3cm-checks-${{ github.workflow }}-${{ inputs.kind }}-${{ inputs.image-name }}-${{ github.head_ref || github.ref }}
       cancel-in-progress: ${{ github.ref_type != 'tag' }}
     outputs:
       package-sha256: ${{ steps.package.outputs.sha256 }}
@@ -379,11 +381,18 @@ jobs:
         if: github.ref_type == 'tag' && inputs.kind != 'image' && (inputs.version-package != '' || (inputs.kind == 'module' && inputs.module-wasm != 'none'))
         env:
           PKG: ${{ inputs.version-package }}
+          KIND: ${{ inputs.kind }}
         working-directory: ${{ env.CARGO_DIR }}
         run: |
           cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/meta.json"
           v=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); n=sys.argv[2]; vs={p["version"] for p in m["packages"] if not n or p["name"]==n}; print(vs.pop() if len(vs)==1 else "")' "$RUNNER_TEMP/meta.json" "$PKG")
-          test "v$v" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME but Cargo version '$v'"; exit 1; }
+          # outside modules, a pre-release tag of that version (v1.2.3-rc.1 for Cargo 1.2.3, a
+          # probe before the real tag) passes too; a module package carries its exact version
+          case "$GITHUB_REF_NAME" in
+            "v$v") [ -n "$v" ] ;;
+            "v$v"-?*) [ -n "$v" ] && [ "$KIND" != module ] ;;
+            *) false ;;
+          esac || { echo "::error::tag $GITHUB_REF_NAME but Cargo version '$v'"; exit 1; }
 
       # The package is packed here, unsigned; release.yml signs these exact bytes.
       - name: Pack module (unsigned)
@@ -454,7 +463,7 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: i3cm-image-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+      group: i3cm-image-${{ github.workflow }}-${{ inputs.image-name }}-${{ github.head_ref || github.ref }}
       cancel-in-progress: ${{ github.ref_type != 'tag' }}
     outputs:
       image-sha256: ${{ steps.build.outputs.sha256 }}
@@ -514,7 +523,8 @@ jobs:
           {
             echo "digest=$digest"
             echo "sha256=$(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)"
-            echo "artifact=i3cm-image-$GITHUB_RUN_ATTEMPT"
+            # the image name in the artifact name: several image calls in one run each upload one
+            echo "artifact=i3cm-image-${IMAGE##*/}-$GITHUB_RUN_ATTEMPT"
           } >> "$GITHUB_OUTPUT"
           echo "built $IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
 
