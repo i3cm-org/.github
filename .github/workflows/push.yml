@@ -381,11 +381,18 @@ jobs:
         if: github.ref_type == 'tag' && inputs.kind != 'image' && (inputs.version-package != '' || (inputs.kind == 'module' && inputs.module-wasm != 'none'))
         env:
           PKG: ${{ inputs.version-package }}
+          KIND: ${{ inputs.kind }}
         working-directory: ${{ env.CARGO_DIR }}
         run: |
           cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/meta.json"
           v=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); n=sys.argv[2]; vs={p["version"] for p in m["packages"] if not n or p["name"]==n}; print(vs.pop() if len(vs)==1 else "")' "$RUNNER_TEMP/meta.json" "$PKG")
-          test "v$v" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME but Cargo version '$v'"; exit 1; }
+          # outside modules, a pre-release tag of that version (v1.2.3-rc.1 for Cargo 1.2.3, a
+          # probe before the real tag) passes too; a module package carries its exact version
+          case "$GITHUB_REF_NAME" in
+            "v$v") [ -n "$v" ] ;;
+            "v$v"-?*) [ -n "$v" ] && [ "$KIND" != module ] ;;
+            *) false ;;
+          esac || { echo "::error::tag $GITHUB_REF_NAME but Cargo version '$v'"; exit 1; }
 
       # The package is packed here, unsigned; release.yml signs these exact bytes.
       - name: Pack module (unsigned)

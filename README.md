@@ -85,7 +85,9 @@ the pushed digest must equal the digest the build recorded.
 - **Pre-releases:** a tag `v<x.y.z>-<pre>` (for example `v1.2.0-rc.1`, a probe before the real
   tag) runs the same path. Images and aliases get only that tag; no floating tag such as `latest`
   exists, so nothing else moves. The GitHub release is marked as a pre-release and never becomes
-  the latest release.
+  the latest release. Outside modules, `version-package` accepts a pre-release tag of its Cargo
+  version (`v1.2.0-rc.1` for `1.2.0`), so the probe needs no version change; a module's tag must
+  equal its version.
 - **Several images from one repository:** call `push.yml` and `release.yml` once per image. The
   concurrency groups of `push.yml` include the kind and the image name, so the calls of one run
   do not cancel each other. Let the second release call need the first, so that only one of them
