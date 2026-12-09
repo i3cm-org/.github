@@ -516,7 +516,8 @@ jobs:
           {
             echo "digest=$digest"
             echo "sha256=$(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)"
-            echo "artifact=i3cm-image-$GITHUB_RUN_ATTEMPT"
+            # the image name in the artifact name: several image calls in one run each upload one
+            echo "artifact=i3cm-image-${IMAGE##*/}-$GITHUB_RUN_ATTEMPT"
           } >> "$GITHUB_OUTPUT"
           echo "built $IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
 

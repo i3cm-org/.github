@@ -45,7 +45,7 @@ commands can be overridden (`build-command`, `test-command`). See the `inputs` i
 ## Artifact handoff
 
 On a tag, `push.yml` uploads `i3cm-package-<attempt>`, `i3cm-dist-<attempt>` or
-`i3cm-image-<attempt>` with a `SHA256SUMS` file. It returns the artifact name and the SHA-256 of
+`i3cm-image-<image name>-<attempt>` with a `SHA256SUMS` file. It returns the artifact name and the SHA-256 of
 that file as outputs. The caller passes these outputs to
 `release.yml`. The release jobs download the artifacts from the same run, compare both checksums,
 and only then sign. Images are pushed from the OCI archive with `skopeo --preserve-digests`, and
