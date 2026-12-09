@@ -151,6 +151,7 @@ jobs:
             i3cm-example-module) modules="example"; images="" ;;
             i3cm-drones)         modules="";        images="i3cm-drone i3cm-runner" ;;
             i3cm-base)           modules="";        images="i3cm-base i3cm-kernel i3cm-ui" ;;
+            i3cm-text)           modules="tpl text"; images="" ;;
             *)                   modules="${repo#i3cm-}"; images="$repo" ;;
           esac
           if [ "$KIND" = module ]; then
