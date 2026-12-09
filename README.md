@@ -62,7 +62,9 @@ the pushed digest must equal the digest the build recorded.
 - `package-name` and the last segment of `image-name` must be on the list of names for the
   repository. That list is kept in `release.yml` (job `gate`), not in the calling repository:
   `i3cm-<name>` publishes the module `<name>` or the image `i3cm-<name>`. The exceptions are
-  listed there (for example `i3cm-drones` publishes `i3cm-drone` and `i3cm-runner`).
+  listed there (for example `i3cm-drones` publishes `i3cm-drone` and `i3cm-runner`, and
+  `i3cm-base` publishes `i3cm-kernel` and `i3cm-ui`, and `i3cm-base` as the old name of the
+  kernel image).
 - The image name in the artifact must equal the input `image-name`.
 
 ## Signing and publishing
@@ -74,6 +76,15 @@ the pushed digest must equal the digest the build recorded.
   repository's `cosign.pub` (input `cosign-public-key`). cosign needs write access to ghcr to
   store the signature, so `image-sign` holds `packages: write`. The registry login is its own
   step, and the key is only in the environment of the signing step.
+- **Image aliases** (input `image-aliases`): further names of the same image, for example the old
+  name of a renamed image for one release. `image-push` copies the pushed digest to each alias
+  under the same tag (never moving an existing tag), and `image-sign` signs and verifies each
+  alias by digest; cosign keeps the signature next to the image, so every name needs its own.
+  Each alias must be on the repository's list of names (job `gate`).
+- **Several images from one repository:** call `push.yml` and `release.yml` once per image. The
+  concurrency groups of `push.yml` include the kind and the image name, so the calls of one run
+  do not cancel each other. Let the second release call need the first, so that only one of them
+  creates the GitHub release; the second adds its image to the release notes.
 - **Module packages:** signed in the format of the kernel's `pack.mjs` (ed25519 over the SHA-256
   of the package, hex, `<package>.sig`) with `I3CM_SIGNING_KEY`. The signature is checked against
   the organisation's public key (input `signing-public-key`). The package is attached to the tag's

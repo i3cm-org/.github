@@ -4,7 +4,8 @@
 #
 #   image    pushed to ghcr.io by digest (bytes of the OCI archive unchanged, an existing tag is
 #            never moved), then signed by digest with cosign in a separate job that never sees
-#            the archive (organisation key, no transparency log), checked against cosign.pub
+#            the archive (organisation key, no transparency log), checked against cosign.pub;
+#            the same digest also under each name of image-aliases (a renamed image), signed too
 #   module   the unsigned package signed with ed25519 (the format of the kernel's pack.mjs:
 #            signature over the SHA-256 of the package, hex), checked against the organisation's
 #            public key, attached to the tag's release and uploaded to i3cm-registry
@@ -58,6 +59,10 @@ on:
         default: ""
       image-artifact:
         description: "push.yml output image-artifact."
+        type: string
+        default: ""
+      image-aliases:
+        description: "Further names of the same image, space-separated (e.g. the old name of a renamed image): the pushed digest is copied there under the same tag and signed. Each must belong to the repository."
         type: string
         default: ""
       cosign-public-key:
@@ -126,6 +131,7 @@ jobs:
           PACKAGE_SHA: ${{ inputs.package-sha256 }}
           IMAGE_NAME: ${{ inputs.image-name }}
           IMAGE_SHA: ${{ inputs.image-sha256 }}
+          IMAGE_ALIASES: ${{ inputs.image-aliases }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           fail() { echo "::error::$*"; exit 1; }
@@ -142,7 +148,7 @@ jobs:
           case "$repo" in
             i3cm-example-module) modules="example"; images="" ;;
             i3cm-drones)         modules="";        images="i3cm-drone i3cm-runner" ;;
-            i3cm-base)           modules="";        images="i3cm-base i3cm-kernel" ;;
+            i3cm-base)           modules="";        images="i3cm-base i3cm-kernel i3cm-ui" ;;
             *)                   modules="${repo#i3cm-}"; images="$repo" ;;
           esac
           if [ "$KIND" = module ]; then
@@ -155,6 +161,12 @@ jobs:
             printf '%s' "$IMAGE_NAME" | grep -Eq '^ghcr\.io/i3cm-org/[a-z0-9][a-z0-9._-]*$' || fail "image-name '$IMAGE_NAME' must be ghcr.io/i3cm-org/<name>"
             case " $images " in *" ${IMAGE_NAME##*/} "*) ;; *) fail "$GITHUB_REPOSITORY may not publish image '$IMAGE_NAME'" ;; esac
           fi
+          for alias in $IMAGE_ALIASES; do
+            [ -n "$IMAGE_SHA" ] || fail "image-aliases without an image"
+            printf '%s' "$alias" | grep -Eq '^ghcr\.io/i3cm-org/[a-z0-9][a-z0-9._-]*$' || fail "image alias '$alias' must be ghcr.io/i3cm-org/<name>"
+            [ "$alias" != "$IMAGE_NAME" ] || fail "image alias '$alias' is the image itself"
+            case " $images " in *" ${alias##*/} "*) ;; *) fail "$GITHUB_REPOSITORY may not publish image '$alias'" ;; esac
+          done
 
   sign-package:
     name: sign package
@@ -272,6 +284,7 @@ jobs:
         id: push
         env:
           IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_ALIASES: ${{ inputs.image-aliases }}
           WANT_DIGEST: ${{ inputs.image-digest }}
         working-directory: ${{ runner.temp }}/img
         run: |
@@ -284,6 +297,18 @@ jobs:
             skopeo copy --all --preserve-digests --digestfile pushed-digest oci-archive:image.oci.tar "$dest"
             test "$(cat pushed-digest)" = "$WANT_DIGEST" || { echo "::error::registry digest $(cat pushed-digest), expected $WANT_DIGEST"; exit 1; }
           fi
+          # the same digest under each alias, from the registry (never moved either)
+          for alias in $IMAGE_ALIASES; do
+            adest="docker://$alias:$GITHUB_REF_NAME"
+            if existing=$(skopeo inspect --no-tags --format '{{.Digest}}' "$adest" 2>/dev/null); then
+              [ "$existing" = "$WANT_DIGEST" ] || { echo "::error::$alias:$GITHUB_REF_NAME exists with digest $existing"; exit 1; }
+              echo "$alias: tag exists with the same digest, not pushing again"
+            else
+              skopeo copy --all --preserve-digests --digestfile alias-digest "docker://$IMAGE_NAME@$WANT_DIGEST" "$adest"
+              test "$(cat alias-digest)" = "$WANT_DIGEST" || { echo "::error::$alias: registry digest $(cat alias-digest), expected $WANT_DIGEST"; exit 1; }
+            fi
+            echo "pushed $alias@$WANT_DIGEST ($GITHUB_REF_NAME, alias of $IMAGE_NAME)" >> "$GITHUB_STEP_SUMMARY"
+          done
           platforms=$(skopeo inspect --raw "docker://$IMAGE_NAME@$WANT_DIGEST" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(json.dumps(sorted(p["platform"]["os"]+"/"+p["platform"]["architecture"] for p in m.get("manifests",[]) if "platform" in p)))')
           echo "ref=$IMAGE_NAME@$WANT_DIGEST" >> "$GITHUB_OUTPUT"
           echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
@@ -323,19 +348,28 @@ jobs:
           COSIGN_PASSWORD: ${{ secrets.I3CM_COSIGN_PASSWORD }}
           REF: ${{ needs.image-push.outputs.ref }}
           IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_ALIASES: ${{ inputs.image-aliases }}
           WANT_DIGEST: ${{ inputs.image-digest }}
         run: |
           [ -n "$I3CM_COSIGN_KEY" ] || { echo "::error::I3CM_COSIGN_KEY is not available (environment release)"; exit 1; }
           [ -n "$COSIGN_PASSWORD" ] || { echo "::error::I3CM_COSIGN_PASSWORD is not available (environment release)"; exit 1; }
           [ "$REF" = "$IMAGE_NAME@$WANT_DIGEST" ] || { echo "::error::refusing to sign $REF"; exit 1; }
           cosign sign --yes --key env://I3CM_COSIGN_KEY --tlog-upload=false "$REF"
+          # the signature lies next to the image, so each alias gets its own (same digest)
+          for alias in $IMAGE_ALIASES; do
+            cosign sign --yes --key env://I3CM_COSIGN_KEY --tlog-upload=false "$alias@$WANT_DIGEST"
+          done
       - name: Verify
         env:
           REF: ${{ needs.image-push.outputs.ref }}
           PUBKEY: ${{ inputs.cosign-public-key }}
+          IMAGE_ALIASES: ${{ inputs.image-aliases }}
+          WANT_DIGEST: ${{ inputs.image-digest }}
         run: |
-          cosign verify --key "$PUBKEY" --insecure-ignore-tlog=true "$REF" > /dev/null
-          echo "signed and verified $REF" >> "$GITHUB_STEP_SUMMARY"
+          for r in "$REF" $(for a in $IMAGE_ALIASES; do printf '%s@%s ' "$a" "$WANT_DIGEST"; done); do
+            cosign verify --key "$PUBKEY" --insecure-ignore-tlog=true "$r" > /dev/null
+            echo "signed and verified $r" >> "$GITHUB_STEP_SUMMARY"
+          done
 
   publish:
     name: publish release files
@@ -382,6 +416,14 @@ jobs:
           [ -n "$IMAGE_REF" ] && notes="$notes"$'\n\n'"Image: \`$IMAGE_REF\` (cosign-signed)"
           if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             [ "${#files[@]}" -eq 0 ] || gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY"
+            # a second image of the same tag (a caller that releases one image per call) joins the notes
+            if [ -n "$IMAGE_REF" ]; then
+              body=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json body --jq .body)
+              case "$body" in
+                *"$IMAGE_REF"*) ;;
+                *) gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --notes "$body"$'\n\n'"Image: \`$IMAGE_REF\` (cosign-signed)" ;;
+              esac
+            fi
           else
             gh release create "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes"
           fi
