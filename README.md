@@ -80,7 +80,12 @@ the pushed digest must equal the digest the build recorded.
   name of a renamed image for one release. `image-push` copies the pushed digest to each alias
   under the same tag (never moving an existing tag), and `image-sign` signs and verifies each
   alias by digest; cosign keeps the signature next to the image, so every name needs its own.
-  Each alias must be on the repository's list of names (job `gate`).
+  Each alias must be on the repository's list of names (job `gate`). The release notes name
+  every alias with its digest.
+- **Pre-releases:** a tag `v<x.y.z>-<pre>` (for example `v1.2.0-rc.1`, a probe before the real
+  tag) runs the same path. Images and aliases get only that tag; no floating tag such as `latest`
+  exists, so nothing else moves. The GitHub release is marked as a pre-release and never becomes
+  the latest release.
 - **Several images from one repository:** call `push.yml` and `release.yml` once per image. The
   concurrency groups of `push.yml` include the kind and the image name, so the calls of one run
   do not cancel each other. Let the second release call need the first, so that only one of them

@@ -145,6 +145,8 @@ jobs:
             || fail "tagged commit $GITHUB_SHA is not on $DEFAULT_BRANCH"
           repo="${GITHUB_REPOSITORY#*/}"
           # Names a repository may publish. This list lives here, not in the calling repository.
+          # i3cm-base: "i3cm-base" only as the old name of i3cm-kernel (image-aliases), for its
+          # 0.12.4 release; to be taken out of the list after that release.
           case "$repo" in
             i3cm-example-module) modules="example"; images="" ;;
             i3cm-drones)         modules="";        images="i3cm-drone i3cm-runner" ;;
@@ -408,12 +410,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_REF: ${{ needs.image-push.outputs.ref }}
+          IMAGE_ALIASES: ${{ inputs.image-aliases }}
         run: |
           files=()
           [ -d out/package ] && for f in out/package/*; do [ "$(basename "$f")" = SHA256SUMS ] || files+=("$f"); done
           [ -d out/dist ] && for f in out/dist/*; do [ "$(basename "$f")" = SHA256SUMS ] || files+=("$f"); done
+          # a pre-release tag (v1.2.3-rc.1) makes a pre-release that never becomes the latest
+          # release; images carry only the tag itself, so no other tag moves either
+          pre=()
+          case "$GITHUB_REF_NAME" in *-*) pre=(--prerelease --latest=false) ;; esac
+          image_lines=""
+          if [ -n "$IMAGE_REF" ]; then
+            image_lines="Image: \`$IMAGE_REF\` (cosign-signed)"
+            for alias in $IMAGE_ALIASES; do
+              image_lines="$image_lines"$'\n'"Image: \`$alias@${IMAGE_REF#*@}\` (old name of ${IMAGE_REF%@*}, same digest, cosign-signed)"
+            done
+          fi
           notes="Release $GITHUB_REF_NAME"
-          [ -n "$IMAGE_REF" ] && notes="$notes"$'\n\n'"Image: \`$IMAGE_REF\` (cosign-signed)"
+          [ -n "$image_lines" ] && notes="$notes"$'\n\n'"$image_lines"
           if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             [ "${#files[@]}" -eq 0 ] || gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY"
             # a second image of the same tag (a caller that releases one image per call) joins the notes
@@ -421,11 +435,11 @@ jobs:
               body=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json body --jq .body)
               case "$body" in
                 *"$IMAGE_REF"*) ;;
-                *) gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --notes "$body"$'\n\n'"Image: \`$IMAGE_REF\` (cosign-signed)" ;;
+                *) gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --notes "$body"$'\n\n'"$image_lines" ;;
               esac
             fi
           else
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes"
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" "${pre[@]}" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes"
           fi
       - name: Upload package to the registry
         if: inputs.package-sha256 != ''
