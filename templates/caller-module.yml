@@ -28,6 +28,11 @@ jobs:
       # repo: or as directories in the workspace, e.g. a module bundled in the kernel checkout
       # module-dirs: |
       #   .i3cm-kernel/deploy/modules/src/dms
+      # The package and the required modules are loaded with the kernel's start checks in the
+      # kernel image (kernel-check, on by default), the image of the module's minKernel (at least
+      # 0.12.8). repo: to check against other kernel versions as well, name them:
+      # kernel-check-versions: |
+      #   0.12.8
       # repo: if the component crate does not build or test on the host
       # test-command: cargo test --locked -p <name>-logic
       # clippy-args: -p <name>-logic --all-targets -- -D warnings
