@@ -466,6 +466,7 @@ jobs:
           if [ -n "$(printf '%s' "$DIRS" | tr -d '[:space:]')" ]; then
             set --
             while read -r f; do set -- "$@" "$f"; done < "$RUNNER_TEMP/module-args"
+            # shellcheck disable=SC2016
             node --input-type=module -e '
               import fs from "node:fs";
               import path from "node:path";
@@ -481,7 +482,7 @@ jobs:
               }' "$check" "$@"
           fi
           chmod -R a+rX "$check"
-          versions="$VERSIONS"
+          versions="${VERSIONS}"
           if [ -z "$(printf '%s' "$versions" | tr -d '[:space:]')" ]; then
             # the module's minKernel, not below the first kernel with module check
             versions=$(tar -xzOf "$own" module.json | node -e '
@@ -492,13 +493,15 @@ jobs:
               const older = a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
               console.log(older < 0 ? first : v);')
           fi
+          set --
+          for f in "$check"/*; do set -- "$@" "/check/${f##*/}"; done
           rc=0
           for v in $versions; do
             printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::kernel-check-versions: '$v' is not a version"; exit 1; }
-            echo "kernel $v: $IMAGE:v$v module check $(cd "$check" && ls | tr '\n' ' ')"
+            echo "kernel $v: $IMAGE:v$v module check $*"
             docker pull -q "$IMAGE:v$v" >/dev/null || { echo "::error::cannot pull $IMAGE:v$v (it must exist and be public)"; exit 1; }
             r=0
-            (cd "$check" && docker run --rm --network none -v "$check:/check:ro" "$IMAGE:v$v" module check $(ls | sed 's|^|/check/|')) \
+            docker run --rm --network none -v "$check:/check:ro" "$IMAGE:v$v" module check "$@" \
               > "$RUNNER_TEMP/kernel-check-$v.json" || r=$?
             cat "$RUNNER_TEMP/kernel-check-$v.json"
             if [ "$r" -ne 0 ]; then
