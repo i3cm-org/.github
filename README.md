@@ -55,15 +55,16 @@ the kernel does at its start and at an installation, without a database:
 
 - the checks of each package and each module part;
 - the merge with the kernel's catalog, where a module the start would leave out fails the check;
-- the model;
-- the code of every module with operations, compiled and linked against the kernel's interfaces,
-  and the named filters bound to hooks.
+- the model and the translations;
+- the code of the package and of the packages from `module-deps`, compiled and linked against the
+  kernel's interfaces, and the named filters bound to hooks. Modules from `module-dirs` join as
+  catalog parts; their code is not checked.
 
 Not covered: signatures and trust, the schema changes in the database, and the module sync per
 tenant.
 
 `kernel-check-versions` names the kernel versions to check against, one per line. By default it
-is the module's `minKernel`, and at least 0.12.8. The image `kernel-image:v<version>` must be
+is the module's `minKernel`, and at least 0.12.8. A list given replaces this default. The image `kernel-image:v<version>` must be
 pullable without credentials. The workflow has no `packages: read` permission, so the kernel's
 image package must be public.
 

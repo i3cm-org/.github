@@ -30,7 +30,8 @@ jobs:
       #   .i3cm-kernel/deploy/modules/src/dms
       # The package and the required modules are loaded with the kernel's start checks in the
       # kernel image (kernel-check, on by default), the image of the module's minKernel (at least
-      # 0.12.8). repo: to check against other kernel versions as well, name them:
+      # 0.12.8). repo: to check against other kernel versions, name them all (the list replaces
+      # the default, so include the minKernel version if you still want it):
       # kernel-check-versions: |
       #   0.12.8
       # repo: if the component crate does not build or test on the host

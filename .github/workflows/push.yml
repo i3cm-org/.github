@@ -102,7 +102,7 @@ on:
         type: string
         default: ""
       kernel-check:
-        description: "module: load the package and the required modules with the kernel's own start checks (i3cm-server module check in the kernel image, no database): every part, the merged catalog, the model and the code (compiled and linked). Packs the module on every run for it."
+        description: "module: load the package and the required modules with the kernel's own start checks (i3cm-server module check in the kernel image, no database): every part, the merged catalog, the model and the code of the packages (compiled and linked; not of modules from module-dirs). Packs the module on every run for it."
         type: boolean
         default: true
       kernel-image:
@@ -110,7 +110,7 @@ on:
         type: string
         default: ghcr.io/i3cm-org/i3cm-kernel
       kernel-check-versions:
-        description: "module: kernel versions to check against, one per line (e.g. 0.12.8). Default: the module's minKernel, but not below 0.12.8 (the first kernel with module check)."
+        description: "module: kernel versions to check against, one per line (e.g. 0.12.8). Default: the module's minKernel, but not below 0.12.8 (the first kernel with module check). A list replaces the default."
         type: string
         default: ""
       module-wasm:
