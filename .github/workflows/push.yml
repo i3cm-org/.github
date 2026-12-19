@@ -101,6 +101,18 @@ on:
         description: "Directories of required modules, one per line, relative to the workspace; the kernel checkout is .i3cm-kernel (e.g. .i3cm-kernel/deploy/modules/src/dms). For modules without published packages."
         type: string
         default: ""
+      kernel-check:
+        description: "module: load the package and the required modules with the kernel's own start checks (i3cm-server module check in the kernel image, no database): every part, the merged catalog, the model and the code of the packages (compiled and linked; not of modules from module-dirs). Packs the module on every run for it."
+        type: boolean
+        default: true
+      kernel-image:
+        description: "module: the kernel image the check runs in (its tag is v<version>)."
+        type: string
+        default: ghcr.io/i3cm-org/i3cm-kernel
+      kernel-check-versions:
+        description: "module: kernel versions to check against, one per line (e.g. 0.12.8). Default: the module's minKernel, but not below 0.12.8 (the first kernel with module check). A list replaces the default."
+        type: string
+        default: ""
       module-wasm:
         description: "File name of the component in <target>/wasm32-wasip2/release/ (default: the only *.wasm there). 'none' for a module without a component (pages and types only): it is packed without WASM, and the tag alone gives its version."
         type: string
@@ -395,9 +407,10 @@ jobs:
           esac || { echo "::error::tag $GITHUB_REF_NAME but Cargo version '$v'"; exit 1; }
 
       # The package is packed here, unsigned; release.yml signs these exact bytes.
+      # On a tag for the release; on every run when the kernel checks the package.
       - name: Pack module (unsigned)
         id: package
-        if: github.ref_type == 'tag' && inputs.kind == 'module'
+        if: inputs.kind == 'module' && (github.ref_type == 'tag' || inputs.kernel-check)
         env:
           WASM_NAME: ${{ inputs.module-wasm }}
         run: |
@@ -416,15 +429,91 @@ jobs:
           while read -r f; do set -- "$@" --module "$f"; done < "$RUNNER_TEMP/module-args"
           out="$RUNNER_TEMP/i3cm-package"
           rm -rf "$out"
+          # a branch run packs with the version module.ts declares
+          if [ "$GITHUB_REF_TYPE" = tag ]; then set -- "$@" --version "${GITHUB_REF_NAME#v}"; fi
           env -u I3CM_SIGNING_KEY node .i3cm-kernel/tools/typecat/pack.mjs .i3cm-kernel/types . \
-            --version "${GITHUB_REF_NAME#v}" --out "$out" "$@"
+            --out "$out" "$@"
           ls "$out"/*.sig >/dev/null 2>&1 && { echo "::error::package unexpectedly signed"; exit 1; }
-          (cd "$out" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
-          echo "sha256=$(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "artifact=i3cm-package-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            (cd "$out" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+            echo "sha256=$(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+            echo "artifact=i3cm-package-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The package with the required modules as the kernel loads them at its start, run in the
+      # kernel image (its catalog and bundled modules, no database, no network): a package the
+      # kernel would refuse or leave out fails here. Required modules from module-deps join as
+      # packages (their code checked too), those from module-dirs as catalog parts (their code is
+      # not at hand). The kernel image must be readable without credentials (a public package).
+      - name: Kernel start check
+        if: inputs.kind == 'module' && inputs.kernel-check
+        env:
+          IMAGE: ${{ inputs.kernel-image }}
+          VERSIONS: ${{ inputs.kernel-check-versions }}
+          DIRS: ${{ inputs.module-dirs }}
+        run: |
+          printf '%s' "$IMAGE" | grep -Eq '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+$' || { echo "::error::kernel-image must be an image name without tag, not '$IMAGE'"; exit 1; }
+          check="$RUNNER_TEMP/kernel-check"
+          rm -rf "$check" && mkdir -p "$check"
+          set -- "$RUNNER_TEMP"/i3cm-package/*.tar.gz
+          [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one package in $RUNNER_TEMP/i3cm-package"; exit 1; }
+          own="$1"
+          cp "$own" "$check/"
+          # required modules: packages as they are, directories as their catalog parts
+          while read -r f; do
+            case "$f" in *.tar.gz) cp "$f" "$check/" ;; esac
+          done < "$RUNNER_TEMP/module-args"
+          if [ -n "$(printf '%s' "$DIRS" | tr -d '[:space:]')" ]; then
+            set --
+            while read -r f; do set -- "$@" "$f"; done < "$RUNNER_TEMP/module-args"
+            # shellcheck disable=SC2016
+            node --input-type=module -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              import { buildCatalog, moduleRoot } from "./.i3cm-kernel/tools/typecat/typecat.mjs";
+              const [out, ...mods] = process.argv.slice(1);
+              const cat = buildCatalog(".i3cm-kernel/types", { modules: [...mods, "."] });
+              for (const m of mods.filter((p) => !p.endsWith(".tar.gz"))) {
+                const name = /name\s*:\s*["\x27]([\w-]+)["\x27]/.exec(fs.readFileSync(path.join(moduleRoot(m), "module.ts"), "utf8"))[1];
+                const own = (x) => x.split(":")[0] === name;
+                const part = { format: cat.format, modules: cat.modules.filter((x) => x.name === name), types: cat.types.filter((t) => own(t.name)),
+                  references: cat.references.filter((r) => own(r.name)), textTypes: cat.textTypes.filter((t) => own(t.name)) };
+                fs.writeFileSync(path.join(out, `${name}.json`), JSON.stringify(part));
+              }' "$check" "$@"
+          fi
+          chmod -R a+rX "$check"
+          versions="${VERSIONS}"
+          if [ -z "$(printf '%s' "$versions" | tr -d '[:space:]')" ]; then
+            # the module's minKernel, not below the first kernel with module check
+            versions=$(tar -xzOf "$own" module.json | node -e '
+              const m = JSON.parse(require("fs").readFileSync(0, "utf8")).modules[0];
+              const first = "0.12.8", v = m.minKernel ?? first;
+              const n = (x) => x.split(".").map(Number);
+              const [a, b] = [n(v), n(first)];
+              const older = a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+              console.log(older < 0 ? first : v);')
+          fi
+          set --
+          for f in "$check"/*; do set -- "$@" "/check/${f##*/}"; done
+          rc=0
+          for v in $versions; do
+            printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::kernel-check-versions: '$v' is not a version"; exit 1; }
+            echo "kernel $v: $IMAGE:v$v module check $*"
+            docker pull -q "$IMAGE:v$v" >/dev/null || { echo "::error::cannot pull $IMAGE:v$v (it must exist and be public)"; exit 1; }
+            r=0
+            docker run --rm --network none -v "$check:/check:ro" "$IMAGE:v$v" module check "$@" \
+              > "$RUNNER_TEMP/kernel-check-$v.json" || r=$?
+            cat "$RUNNER_TEMP/kernel-check-$v.json"
+            if [ "$r" -ne 0 ]; then
+              rc=1
+              # shellcheck disable=SC2016
+              node -e 'try{const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));for(const e of r.errors??[])console.log(`::error::kernel ${process.argv[2]}: ${e.module?e.module+": ":""}${e.error_id}: ${e.description.replace(/\n/g," ")}`)}catch{console.log(`::error::kernel ${process.argv[2]}: module check failed`)}' "$RUNNER_TEMP/kernel-check-$v.json" "$v"
+            fi
+          done
+          exit $rc
 
       - name: Upload package
-        if: steps.package.outcome == 'success'
+        if: github.ref_type == 'tag' && steps.package.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.package.outputs.artifact }}

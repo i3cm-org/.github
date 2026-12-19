@@ -36,11 +36,37 @@ Templates for the calling workflow (copy to `.github/workflows/ci.yml` and adjus
 | clippy | `cargo clippy --locked <clippy-args>` | same, in `ops/` | – |
 | build | `cargo build --locked --workspace` | `cargo build --locked --release --target wasm32-wasip2`, local paths remapped | – |
 | test | `cargo test --locked --workspace` | same, in `ops/` | – |
-| tag: artifact | `dist-command` output in `dist/` | unsigned package from `pack.mjs` | – |
+| pack | – | unsigned package from `pack.mjs` (every run with `kernel-check`, else tags only) | – |
+| kernel check | – | `kernel-check` (default on): `i3cm-server module check` in `kernel-image`:v`<version>` on the package and the required modules, see below | – |
+| tag: artifact | `dist-command` output in `dist/` | the package | – |
 | tag: image | if `image-name` is set: OCI archive from `docker buildx` | – | same |
 
 Typecat and lint can be switched off (`typecat`, `lint`, `fmt`, `clippy`), and the build and test
 commands can be overridden (`build-command`, `test-command`). See the `inputs` in `push.yml`.
+
+## Kernel check of modules
+
+A module package that the kernel would refuse must not pass CI. With `kernel-check` (default
+on), `push.yml` packs the module on every run and runs `i3cm-server module check` (kernel 0.12.8
+and later) in the kernel image, without a database or network. The check gets the package and the
+required modules: packages from `module-deps` as they are, directories from `module-dirs` as their
+catalog parts. The kernel image adds its own catalog and bundled modules. The check then does what
+the kernel does at its start and at an installation, without a database:
+
+- the checks of each package and each module part;
+- the merge with the kernel's catalog, where a module the start would leave out fails the check;
+- the model and the translations;
+- the code of the package and of the packages from `module-deps`, compiled and linked against the
+  kernel's interfaces, and the named filters bound to hooks. Modules from `module-dirs` join as
+  catalog parts; their code is not checked.
+
+Not covered: signatures and trust, the schema changes in the database, and the module sync per
+tenant.
+
+`kernel-check-versions` names the kernel versions to check against, one per line. By default it
+is the module's `minKernel`, and at least 0.12.8. A list given replaces this default. The image `kernel-image:v<version>` must be
+pullable without credentials. The workflow has no `packages: read` permission, so the kernel's
+image package must be public.
 
 ## Artifact handoff
 
