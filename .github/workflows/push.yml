@@ -101,6 +101,10 @@ on:
         description: "Directories of required modules, one per line, relative to the workspace; the kernel checkout is .i3cm-kernel (e.g. .i3cm-kernel/deploy/modules/src/dms). For modules without published packages."
         type: string
         default: ""
+      kernel-check:
+        description: "Module: pack the module (unsigned) on every push and run `i3cm-server module check` on it in the kernel image of its minKernel (ghcr.io/i3cm-org/i3cm-kernel:v<minKernel>, at least v0.12.8), with the packages of module-deps (code checked) and the parts of module-dirs (code not checked)."
+        type: boolean
+        default: true
       module-wasm:
         description: "File name of the component in <target>/wasm32-wasip2/release/ (default: the only *.wasm there). 'none' for a module without a component (pages and types only): it is packed without WASM, and the tag alone gives its version."
         type: string
@@ -377,6 +381,24 @@ jobs:
         run: |
           if [ -n "$TEST_COMMAND" ]; then eval "$TEST_COMMAND"; else cargo test --locked --workspace; fi
 
+      # the component of the module, for the package on a tag and for the kernel check
+      - name: Module component
+        if: inputs.kind == 'module' && (github.ref_type == 'tag' || inputs.kernel-check)
+        env:
+          WASM_NAME: ${{ inputs.module-wasm }}
+        run: |
+          if [ "$WASM_NAME" = none ]; then echo "MODULE_WASM=" >> "$GITHUB_ENV"; exit 0; fi
+          target=$(cd "$CARGO_DIR" && cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          rel="$target/wasm32-wasip2/release"
+          if [ -n "$WASM_NAME" ]; then wasm="$rel/$WASM_NAME"; else
+            set -- "$rel"/*.wasm
+            [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one .wasm in $rel, set module-wasm"; exit 1; }
+            wasm="$1"
+          fi
+          [ -f "$wasm" ] || { echo "::error::no component $wasm"; exit 1; }
+          if grep -aqF "$HOME/" "$wasm"; then echo "::error::component contains local paths"; exit 1; fi
+          echo "MODULE_WASM=$wasm" >> "$GITHUB_ENV"
+
       - name: Version matches the tag
         if: github.ref_type == 'tag' && inputs.kind != 'image' && (inputs.version-package != '' || (inputs.kind == 'module' && inputs.module-wasm != 'none'))
         env:
@@ -398,21 +420,9 @@ jobs:
       - name: Pack module (unsigned)
         id: package
         if: github.ref_type == 'tag' && inputs.kind == 'module'
-        env:
-          WASM_NAME: ${{ inputs.module-wasm }}
         run: |
           set --
-          if [ "$WASM_NAME" = none ]; then wasm=""; else
-          target=$(cd "$CARGO_DIR" && cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-          rel="$target/wasm32-wasip2/release"
-          if [ -n "$WASM_NAME" ]; then wasm="$rel/$WASM_NAME"; else
-            set -- "$rel"/*.wasm
-            [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one .wasm in $rel, set module-wasm"; exit 1; }
-            wasm="$1"
-          fi
-          if grep -aqF "$HOME/" "$wasm"; then echo "::error::component contains local paths"; exit 1; fi
-          set -- --wasm "$wasm"
-          fi
+          if [ -n "$MODULE_WASM" ]; then set -- --wasm "$MODULE_WASM"; fi
           while read -r f; do set -- "$@" --module "$f"; done < "$RUNNER_TEMP/module-args"
           out="$RUNNER_TEMP/i3cm-package"
           rm -rf "$out"
@@ -422,6 +432,88 @@ jobs:
           (cd "$out" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           echo "sha256=$(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "artifact=i3cm-package-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      # The kernel image of the module's minKernel checks the package as an installation and the
+      # start would: `i3cm-server module check`, no network, files read-only. Nothing is published.
+      - name: Kernel check
+        if: inputs.kind == 'module' && inputs.kernel-check
+        run: |
+          dir="$RUNNER_TEMP/kernel-check"
+          rm -rf "$dir" && mkdir -p "$dir/check" "$dir/tmp"
+          set --
+          if [ -n "$MODULE_WASM" ]; then set -- --wasm "$MODULE_WASM"; fi
+          while read -r f; do set -- "$@" --module "$f"; done < "$RUNNER_TEMP/module-args"
+          # the module itself: on a tag the package just packed for the release, otherwise packed
+          # here the same way, unsigned (version: the one module.ts declares)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            set -- "$RUNNER_TEMP/i3cm-package"/*.tar.gz
+            [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one package in $RUNNER_TEMP/i3cm-package"; exit 1; }
+            pkg="$1"
+          else
+            env -u I3CM_SIGNING_KEY node .i3cm-kernel/tools/typecat/pack.mjs .i3cm-kernel/types . --out "$dir/tmp/self" "$@" > "$dir/self.json"
+            pkg="$dir/tmp/self/$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])["file"])' "$dir/self.json")"
+          fi
+          cp "$pkg" "$dir/check/"
+          # module-deps as their packages, module-dirs as their parts (module.json of an unsigned
+          # pack of the directory, named <name>.json)
+          i=0
+          while read -r f; do
+            i=$((i + 1))
+            if [ -f "$f" ]; then cp "$f" "$dir/check/"; continue; fi
+            set --
+            while read -r g; do [ "$g" = "$f" ] || set -- "$@" --module "$g"; done < "$RUNNER_TEMP/module-args"
+            env -u I3CM_SIGNING_KEY node .i3cm-kernel/tools/typecat/pack.mjs .i3cm-kernel/types "$f" --out "$dir/tmp/dir-$i" "$@" > "$dir/dir-$i.json"
+            python3 - "$dir/dir-$i.json" "$dir/tmp/dir-$i" "$dir/check" <<'EOF'
+          import json, os, sys, tarfile
+          entry = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+          with tarfile.open(os.path.join(sys.argv[2], entry["file"]), "r:gz") as t:
+              part = t.extractfile("module.json").read()
+          open(os.path.join(sys.argv[3], entry["name"] + ".json"), "wb").write(part)
+          EOF
+          done < "$RUNNER_TEMP/module-args"
+          # the kernel version: the module's minKernel, at least 0.12.8 (the first with module check)
+          version=$(python3 - "$pkg" <<'EOF'
+          import json, re, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:gz") as t:
+              mod = json.load(t.extractfile("module.json"))["modules"][0]
+          floor = "0.12.8"
+          def key(v):
+              m = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", v)
+              if not m:
+                  sys.exit(f"minKernel '{v}' is not MAJOR.MINOR.PATCH[-PRE]")
+              core = tuple(int(x) for x in m.group(1, 2, 3))
+              if m.group(4) is None:
+                  return core + ((1,),)
+              return core + ((0,) + tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in m.group(4).split(".")),)
+          mk = mod.get("minKernel") or floor
+          print(mk if key(mk) >= key(floor) else floor)
+          EOF
+          )
+          image="ghcr.io/i3cm-org/i3cm-kernel:v$version"
+          docker pull -q "$image" || { echo "::error::no kernel image $image for the module's minKernel; publish it, change minKernel, or set kernel-check: false"; exit 1; }
+          # the image runs as user 10001
+          chmod -R a+rX "$dir/check"
+          set --
+          for f in "$dir/check"/*; do set -- "$@" "/check/$(basename "$f")"; done
+          echo "kernel check against $image: $*"
+          rc=0
+          docker run --rm --network none -v "$dir/check:/check:ro" "$image" module check "$@" > "$dir/report.json" || rc=$?
+          python3 - "$dir/report.json" "$image" <<'EOF' || true
+          import json, os, sys
+          try:
+              r = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+          except Exception:
+              print("no report"); sys.exit(0)
+          for m in r.get("modules", []):
+              print(f'{m.get("name")} {m.get("version", "")} from {m.get("from")}: code {m.get("code")}')
+          for e in r.get("errors", []):
+              f = (e.get("params") or {}).get("file")
+              print(f'::error::kernel check ({sys.argv[2]}): {e.get("module", "")}: {e.get("error_id")}{" " + f if f else ""}: {e.get("description")}')
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(f'kernel check against {sys.argv[2]} (kernel {r.get("kernel")}): {"ok" if r.get("ok") else str(len(r.get("errors", []))) + " error(s)"}\n')
+          EOF
+          [ "$rc" -ne 2 ] || echo "::error::module check refused the call (exit status 2)"
+          exit $rc
 
       - name: Upload package
         if: steps.package.outcome == 'success'

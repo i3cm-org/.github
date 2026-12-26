@@ -36,10 +36,11 @@ Templates for the calling workflow (copy to `.github/workflows/ci.yml` and adjus
 | clippy | `cargo clippy --locked <clippy-args>` | same, in `ops/` | – |
 | build | `cargo build --locked --workspace` | `cargo build --locked --release --target wasm32-wasip2`, local paths remapped | – |
 | test | `cargo test --locked --workspace` | same, in `ops/` | – |
+| kernel check | – | `kernel-check` (on by default): the module packed unsigned (on a tag: the release package), checked with `i3cm-server module check` in `ghcr.io/i3cm-org/i3cm-kernel:v<minKernel>` (at least `v0.12.8`), with the packages of `module-deps` and the parts of `module-dirs`; `docker run --network none` | – |
 | tag: artifact | `dist-command` output in `dist/` | unsigned package from `pack.mjs` | – |
 | tag: image | if `image-name` is set: OCI archive from `docker buildx` | – | same |
 
-Typecat and lint can be switched off (`typecat`, `lint`, `fmt`, `clippy`), and the build and test
+Typecat, the kernel check and lint can be switched off (`typecat`, `kernel-check`, `lint`, `fmt`, `clippy`), and the build and test
 commands can be overridden (`build-command`, `test-command`). See the `inputs` in `push.yml`.
 
 ## Artifact handoff
@@ -50,6 +51,17 @@ that file as outputs. The caller passes these outputs to
 `release.yml`. The release jobs download the artifacts from the same run, compare both checksums,
 and only then sign. Images are pushed from the OCI archive with `skopeo --preserve-digests`, and
 the pushed digest must equal the digest the build recorded.
+
+## Kernel check (modules)
+
+With `kernel-check` (default `true`) every push of a module packs the module unsigned, as a tag
+would, and runs `i3cm-server module check` in the kernel image of the module's `minKernel`:
+`ghcr.io/i3cm-org/i3cm-kernel:v<minKernel>`, or `v0.12.8` (the first kernel with `module check`)
+when `minKernel` is older or missing. The packages of `module-deps` go in as packages (their code
+is checked); each directory of `module-dirs` goes in as its part (`<name>.json`, the
+`module.json` of an unsigned pack of the directory; its code is not checked). The check runs with
+`docker run --network none` and the files mounted read-only. An error in the report fails the job;
+so does a `minKernel` without a published kernel image. The runner needs Docker.
 
 ## Binding to repository and tag
 
