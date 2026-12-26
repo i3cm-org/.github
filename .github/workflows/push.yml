@@ -377,6 +377,9 @@ jobs:
         if: inputs.kind != 'image'
         env:
           TEST_COMMAND: ${{ inputs.test-command }}
+          # tests that fetch an embedded PostgreSQL ask the GitHub API for its releases; with the
+          # job's token they are not throttled like anonymous requests from a shared address
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: ${{ env.CARGO_DIR }}
         run: |
           if [ -n "$TEST_COMMAND" ]; then eval "$TEST_COMMAND"; else cargo test --locked --workspace; fi
