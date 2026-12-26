@@ -363,15 +363,24 @@ jobs:
           for alias in $IMAGE_ALIASES; do
             cosign sign --yes --key env://I3CM_COSIGN_KEY --tlog-upload=false "$alias@$WANT_DIGEST"
           done
+      # Verified with cosign v3 in a directory of its own, after signing: --rekor-threshold=0
+      # (accept a signature without a transparency log entry) replaces the deprecated
+      # --insecure-ignore-tlog and exists from v3.1.7 on; v3 still reads the v2 signature tag.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+          install-dir: ${{ runner.temp }}/cosign-v3
       - name: Verify
         env:
+          COSIGN_V3: ${{ runner.temp }}/cosign-v3/cosign
           REF: ${{ needs.image-push.outputs.ref }}
           PUBKEY: ${{ inputs.cosign-public-key }}
           IMAGE_ALIASES: ${{ inputs.image-aliases }}
           WANT_DIGEST: ${{ inputs.image-digest }}
         run: |
+          case "$("$COSIGN_V3" version 2>&1)" in *GitVersion:*v3.*) ;; *) echo "::error::cosign v3 expected for verifying"; exit 1 ;; esac
           for r in "$REF" $(for a in $IMAGE_ALIASES; do printf '%s@%s ' "$a" "$WANT_DIGEST"; done); do
-            cosign verify --key "$PUBKEY" --insecure-ignore-tlog=true "$r" > /dev/null
+            "$COSIGN_V3" verify --key "$PUBKEY" --rekor-threshold=0 "$r" > /dev/null
             echo "signed and verified $r" >> "$GITHUB_STEP_SUMMARY"
           done
 
