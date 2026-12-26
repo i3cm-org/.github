@@ -73,7 +73,10 @@ the pushed digest must equal the digest the build recorded.
   never moves an existing tag; a re-run with the same digest is accepted. A separate job,
   `image-sign`, never sees the archive. It signs by digest with cosign v2
   (`--key env://I3CM_COSIGN_KEY`, `--tlog-upload=false`) and verifies the signature against the
-  repository's `cosign.pub` (input `cosign-public-key`). cosign needs write access to ghcr to
+  repository's `cosign.pub` (input `cosign-public-key`) with cosign v3.1.7 and
+  `--rekor-threshold=0` (no transparency log entry required; it replaces the deprecated
+  `--insecure-ignore-tlog`). Signing stays on v2, which stores the signature under the tag
+  `sha256-<digest>.sig`; v3 still finds it there. cosign needs write access to ghcr to
   store the signature, so `image-sign` holds `packages: write`. The registry login is its own
   step, and the key is only in the environment of the signing step.
 - **Image aliases** (input `image-aliases`): further names of the same image, for example the old
