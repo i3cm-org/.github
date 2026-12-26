@@ -100,7 +100,8 @@ so does a `minKernel` without a published kernel image. The runner needs Docker.
 - **Pre-releases:** a tag `v<x.y.z>-<pre>` (for example `v1.2.0-rc.1`, a probe before the real
   tag) runs the same path. Images and aliases get only that tag; no floating tag such as `latest`
   exists, so nothing else moves. The GitHub release is marked as a pre-release and never becomes
-  the latest release. Outside modules, `version-package` accepts a pre-release tag of its Cargo
+  the latest release (`--prerelease --latest=false`), also when it existed before the job; a
+  module's release `<name>-<version>` in the registry likewise. Stable tags are unchanged. Outside modules, `version-package` accepts a pre-release tag of its Cargo
   version (`v1.2.0-rc.1` for `1.2.0`), so the probe needs no version change; a module's tag must
   equal its version.
 - **Several images from one repository:** call `push.yml` and `release.yml` once per image. The

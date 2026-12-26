@@ -426,10 +426,11 @@ jobs:
           files=()
           [ -d out/package ] && for f in out/package/*; do [ "$(basename "$f")" = SHA256SUMS ] || files+=("$f"); done
           [ -d out/dist ] && for f in out/dist/*; do [ "$(basename "$f")" = SHA256SUMS ] || files+=("$f"); done
-          # a pre-release tag (v1.2.3-rc.1) makes a pre-release that never becomes the latest
-          # release; images carry only the tag itself, so no other tag moves either
+          # a pre-release tag (v1.2.3-rc.1, anything with a "-" after the version) makes a
+          # pre-release that never becomes the latest release; images carry only the tag itself,
+          # so no other tag moves either. Stable tags: gh's defaults, as before.
           pre=()
-          case "$GITHUB_REF_NAME" in *-*) pre=(--prerelease --latest=false) ;; esac
+          case "${GITHUB_REF_NAME#v}" in *-*) pre=(--prerelease --latest=false) ;; esac
           image_lines=""
           if [ -n "$IMAGE_REF" ]; then
             image_lines="Image: \`$IMAGE_REF\` (cosign-signed)"
@@ -440,6 +441,8 @@ jobs:
           notes="Release $GITHUB_REF_NAME"
           [ -n "$image_lines" ] && notes="$notes"$'\n\n'"$image_lines"
           if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # a release made before (an earlier call of the same run, or by hand) is a pre-release too
+            [ "${#pre[@]}" -eq 0 ] || gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" "${pre[@]}"
             [ "${#files[@]}" -eq 0 ] || gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY"
             # a second image of the same tag (a caller that releases one image per call) joins the notes
             if [ -n "$IMAGE_REF" ]; then
@@ -466,7 +469,11 @@ jobs:
           if gh release view "$tag" -R "$REGISTRY" > /dev/null 2>&1; then
             echo "::error::$REGISTRY already has a release $tag; published packages are never replaced"; exit 1
           fi
-          gh release create "$tag" "$pkg" "$pkg.sig" "$tag.json" -R "$REGISTRY" --title "$tag" \
+          # a pre-release version (0.8.0-alpha.5) is a pre-release in the registry too, never its
+          # latest release; stable versions as before
+          pre=()
+          case "$VERSION" in *-*) pre=(--prerelease --latest=false) ;; esac
+          gh release create "$tag" "$pkg" "$pkg.sig" "$tag.json" "${pre[@]}" -R "$REGISTRY" --title "$tag" \
             --notes "Signed module package from $GITHUB_REPOSITORY $GITHUB_REF_NAME"
 
   # Placeholder until the signed list exists: proposes the entries (spec of i3cm-registry,
