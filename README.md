@@ -41,8 +41,8 @@ Templates for the calling workflow (copy to `.github/workflows/ci.yml` and adjus
 | tag: artifact | `dist-command` output in `dist/` | the package | – |
 | tag: image | if `image-name` is set: OCI archive from `docker buildx` | – | same |
 
-Typecat and lint can be switched off (`typecat`, `lint`, `fmt`, `clippy`), and the build and test
-commands can be overridden (`build-command`, `test-command`). See the `inputs` in `push.yml`.
+Typecat, the kernel check and lint can be switched off (`typecat`, `kernel-check`, `lint`, `fmt`,
+`clippy`), and the build and test commands can be overridden (`build-command`, `test-command`). See the `inputs` in `push.yml`.
 
 ## Kernel check of modules
 
@@ -64,9 +64,15 @@ Not covered: signatures and trust, the schema changes in the database, and the m
 tenant.
 
 `kernel-check-versions` names the kernel versions to check against, one per line. By default it
-is the module's `minKernel`, and at least 0.12.8. A list given replaces this default. The image `kernel-image:v<version>` must be
-pullable without credentials. The workflow has no `packages: read` permission, so the kernel's
-image package must be public.
+is the module's `minKernel` from the package's `module.json`, compared as SemVer, and at least
+0.12.8 (so `0.12.8-rc.1` or an older `minKernel` checks against 0.12.8). A list given replaces this
+default. The image `kernel-image:v<version>` must be pullable without credentials; a missing image
+fails the job. The workflow has no `packages: read` permission, so the kernel's image package must
+be public. The runner needs Docker.
+
+Each version's report is printed; its errors become annotations (with the file, where the report
+names one), and the job summary gets one line per kernel version. An error in any version, or a
+refused call (exit status 2), fails the job.
 
 ## Artifact handoff
 

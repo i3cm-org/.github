@@ -22,6 +22,7 @@ jobs:
       rust-toolchain: stable
       typecat: true
       kernel-ref: main                   # repo: pin the kernel tag the module is built against
+      kernel-check: true                 # module check in the kernel image (default)
       # repo: required modules other than base, as published packages with their SHA-256
       # module-deps: |
       #   https://github.com/i3cm-org/i3cm-registry/releases/download/dms-0.4.3/dms-0.4.3.tar.gz <sha256>
