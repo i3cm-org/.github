@@ -488,14 +488,29 @@ jobs:
           chmod -R a+rX "$check"
           versions="${VERSIONS}"
           if [ -z "$(printf '%s' "$versions" | tr -d '[:space:]')" ]; then
-            # the module's minKernel, not below the first kernel with module check
+            # the module's minKernel, not below the first kernel with module check, compared as
+            # SemVer (a pre-release such as 0.12.8-rc.1 is older than 0.12.8)
             versions=$(tar -xzOf "$own" module.json | node -e '
               const m = JSON.parse(require("fs").readFileSync(0, "utf8")).modules[0];
-              const first = "0.12.8", v = m.minKernel ?? first;
-              const n = (x) => x.split(".").map(Number);
-              const [a, b] = [n(v), n(first)];
-              const older = a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
-              console.log(older < 0 ? first : v);')
+              const first = "0.12.8", v = m.minKernel || first;
+              const parse = (x) => {
+                const r = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(x);
+                if (!r) { console.error(`::error::minKernel '\''${x}'\'' is not MAJOR.MINOR.PATCH[-PRE]`); process.exit(1); }
+                return { core: r.slice(1, 4).map(Number), pre: r[4] ? r[4].split(".") : [] };
+              };
+              const cmp = (x, y) => {
+                for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] - y.core[i];
+                if (!x.pre.length || !y.pre.length) return y.pre.length - x.pre.length;
+                for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i++) {
+                  const [p, q] = [x.pre[i], y.pre[i]], [np, nq] = [/^\d+$/.test(p), /^\d+$/.test(q)];
+                  if (p === q) continue;
+                  if (np && nq) return Number(p) - Number(q);
+                  if (np !== nq) return np ? -1 : 1;
+                  return p < q ? -1 : 1;
+                }
+                return x.pre.length - y.pre.length;
+              };
+              console.log(cmp(parse(v), parse(first)) < 0 ? first : v);')
           fi
           set --
           for f in "$check"/*; do set -- "$@" "/check/${f##*/}"; done
@@ -503,16 +518,29 @@ jobs:
           for v in $versions; do
             printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::kernel-check-versions: '$v' is not a version"; exit 1; }
             echo "kernel $v: $IMAGE:v$v module check $*"
-            docker pull -q "$IMAGE:v$v" >/dev/null || { echo "::error::cannot pull $IMAGE:v$v (it must exist and be public)"; exit 1; }
+            docker pull -q "$IMAGE:v$v" >/dev/null || { echo "::error::cannot pull $IMAGE:v$v (it must exist and be public); publish it, change minKernel or kernel-check-versions, or set kernel-check: false"; exit 1; }
             r=0
             docker run --rm --network none -v "$check:/check:ro" "$IMAGE:v$v" module check "$@" \
               > "$RUNNER_TEMP/kernel-check-$v.json" || r=$?
             cat "$RUNNER_TEMP/kernel-check-$v.json"
-            if [ "$r" -ne 0 ]; then
-              rc=1
-              # shellcheck disable=SC2016
-              node -e 'try{const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));for(const e of r.errors??[])console.log(`::error::kernel ${process.argv[2]}: ${e.module?e.module+": ":""}${e.error_id}: ${e.description.replace(/\n/g," ")}`)}catch{console.log(`::error::kernel ${process.argv[2]}: module check failed`)}' "$RUNNER_TEMP/kernel-check-$v.json" "$v"
-            fi
+            [ "$r" -eq 0 ] || rc=1
+            [ "$r" -ne 2 ] || echo "::error::kernel $v: module check refused the call (exit status 2)"
+            # the report is the last line of the output: modules loaded, errors as annotations,
+            # one line per kernel version in the job summary
+            # shellcheck disable=SC2016
+            node -e '
+              const fs = require("fs"), [file, v, status] = process.argv.slice(1);
+              let r;
+              try { r = JSON.parse(fs.readFileSync(file, "utf8").trim().split("\n").pop()); }
+              catch { if (status !== "0") console.log(`::error::kernel ${v}: module check failed without a report`); process.exit(0); }
+              for (const m of r.modules ?? []) console.log(`${m.name} ${m.version ?? ""} from ${m.from}: code ${m.code}`);
+              for (const e of r.errors ?? []) {
+                const f = e.params?.file ? ` ${e.params.file}` : "";
+                console.log(`::error::kernel ${v}: ${e.module ? e.module + ": " : ""}${e.error_id}${f}: ${String(e.description).replace(/\n/g, " ")}`);
+              }
+              const n = (r.errors ?? []).length;
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `kernel check against kernel ${r.kernel ?? v}: ${status === "0" && n === 0 ? "ok" : n + " error(s)"}\n`);
+            ' "$RUNNER_TEMP/kernel-check-$v.json" "$v" "$r" || true
           done
           exit $rc
 

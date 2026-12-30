@@ -41,8 +41,8 @@ Templates for the calling workflow (copy to `.github/workflows/ci.yml` and adjus
 | tag: artifact | `dist-command` output in `dist/` | the package | – |
 | tag: image | if `image-name` is set: OCI archive from `docker buildx` | – | same |
 
-Typecat and lint can be switched off (`typecat`, `lint`, `fmt`, `clippy`), and the build and test
-commands can be overridden (`build-command`, `test-command`). See the `inputs` in `push.yml`.
+Typecat, the kernel check and lint can be switched off (`typecat`, `kernel-check`, `lint`, `fmt`,
+`clippy`), and the build and test commands can be overridden (`build-command`, `test-command`). See the `inputs` in `push.yml`.
 
 ## Kernel check of modules
 
@@ -64,9 +64,15 @@ Not covered: signatures and trust, the schema changes in the database, and the m
 tenant.
 
 `kernel-check-versions` names the kernel versions to check against, one per line. By default it
-is the module's `minKernel`, and at least 0.12.8. A list given replaces this default. The image `kernel-image:v<version>` must be
-pullable without credentials. The workflow has no `packages: read` permission, so the kernel's
-image package must be public.
+is the module's `minKernel` from the package's `module.json`, compared as SemVer, and at least
+0.12.8 (so `0.12.8-rc.1` or an older `minKernel` checks against 0.12.8). A list given replaces this
+default. The image `kernel-image:v<version>` must be pullable without credentials; a missing image
+fails the job. The workflow has no `packages: read` permission, so the kernel's image package must
+be public. The runner needs Docker.
+
+Each version's report is printed; its errors become annotations (with the file, where the report
+names one), and the job summary gets one line per kernel version. An error in any version, or a
+refused call (exit status 2), fails the job.
 
 ## Artifact handoff
 
@@ -99,7 +105,10 @@ the pushed digest must equal the digest the build recorded.
   never moves an existing tag; a re-run with the same digest is accepted. A separate job,
   `image-sign`, never sees the archive. It signs by digest with cosign v2
   (`--key env://I3CM_COSIGN_KEY`, `--tlog-upload=false`) and verifies the signature against the
-  repository's `cosign.pub` (input `cosign-public-key`). cosign needs write access to ghcr to
+  repository's `cosign.pub` (input `cosign-public-key`) with cosign v3.1.7 and
+  `--rekor-threshold=0` (no transparency log entry required; it replaces the deprecated
+  `--insecure-ignore-tlog`). Signing stays on v2, which stores the signature under the tag
+  `sha256-<digest>.sig`; v3 still finds it there. cosign needs write access to ghcr to
   store the signature, so `image-sign` holds `packages: write`. The registry login is its own
   step, and the key is only in the environment of the signing step.
 - **Image aliases** (input `image-aliases`): further names of the same image, for example the old
@@ -111,7 +120,8 @@ the pushed digest must equal the digest the build recorded.
 - **Pre-releases:** a tag `v<x.y.z>-<pre>` (for example `v1.2.0-rc.1`, a probe before the real
   tag) runs the same path. Images and aliases get only that tag; no floating tag such as `latest`
   exists, so nothing else moves. The GitHub release is marked as a pre-release and never becomes
-  the latest release. Outside modules, `version-package` accepts a pre-release tag of its Cargo
+  the latest release (`--prerelease --latest=false`), also when it existed before the job; a
+  module's release `<name>-<version>` in the registry likewise. Stable tags are unchanged. Outside modules, `version-package` accepts a pre-release tag of its Cargo
   version (`v1.2.0-rc.1` for `1.2.0`), so the probe needs no version change; a module's tag must
   equal its version.
 - **Several images from one repository:** call `push.yml` and `release.yml` once per image. The
