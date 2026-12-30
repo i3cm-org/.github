@@ -385,6 +385,10 @@ jobs:
         if: inputs.kind != 'image'
         env:
           TEST_COMMAND: ${{ inputs.test-command }}
+          # the run's own token (read-only here): downloads from GitHub releases in tests, such
+          # as the binaries of an embedded PostgreSQL, count against the token's rate limit, not
+          # the runner's shared anonymous one (403 otherwise)
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: ${{ env.CARGO_DIR }}
         run: |
           if [ -n "$TEST_COMMAND" ]; then eval "$TEST_COMMAND"; else cargo test --locked --workspace; fi
