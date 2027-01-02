@@ -77,7 +77,7 @@ on:
         type: string
         default: cosign.pub
       signing-public-key:
-        description: "Expected ed25519 public key (hex) of I3CM_SIGNING_KEY."
+        description: "Expected ed25519 public key (hex) of I3CM_SIGNING_KEY; several keys separated by spaces accept a signature that verifies with any of them (while a key changes)."
         type: string
         default: 5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0
       registry-repository:
@@ -242,10 +242,16 @@ jobs:
           const digest = crypto.createHash("sha256").update(fs.readFileSync(file)).digest();
           const entry = JSON.parse(fs.readFileSync(file.replace(/\.tar\.gz$/, ".json"), "utf8"));
           if (entry.sha256 !== digest.toString("hex")) throw new Error("registry entry does not match the package");
+          const expectedKeys = (list) => {
+            const keys = String(list).trim().split(/\s+/).filter(Boolean);
+            if (!keys.length || keys.some((k) => !/^[0-9a-f]{64}$/i.test(k))) throw new Error("signing-public-key must be one or more ed25519 public keys of 64 hex characters, separated by spaces: " + list);
+            return keys.map((k) => ({ hex: k, key: crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(k, "hex")]), format: "der", type: "spki" }) }));
+          };
           const key = crypto.createPrivateKey(process.env.I3CM_SIGNING_KEY);
           const sig = crypto.sign(null, digest, key);
-          const expected = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(wantPub, "hex")]), format: "der", type: "spki" });
-          if (!crypto.verify(null, digest, expected, sig)) throw new Error("signature does not verify with the expected public key " + wantPub);
+          const match = expectedKeys(wantPub).find((e) => crypto.verify(null, digest, e.key, sig));
+          if (!match) throw new Error("signature does not verify with the expected public key " + wantPub);
+          console.log("signed with the expected public key " + match.hex);
           fs.writeFileSync(file + ".sig", sig.toString("hex") + "\n");
           console.log("signed " + file + " (sha256 " + digest.toString("hex") + ")");
           EOF
@@ -308,13 +314,18 @@ jobs:
           const crypto = require("node:crypto"), fs = require("node:fs");
           const wantPub = process.argv[2];
           const { GITHUB_REPOSITORY: repo, GITHUB_REF_NAME: tag } = process.env;
+          const expectedKeys = (list) => {
+            const keys = String(list).trim().split(/\s+/).filter(Boolean);
+            if (!keys.length || keys.some((k) => !/^[0-9a-f]{64}$/i.test(k))) throw new Error("signing-public-key must be one or more ed25519 public keys of 64 hex characters, separated by spaces: " + list);
+            return keys.map((k) => ({ hex: k, key: crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(k, "hex")]), format: "der", type: "spki" }) }));
+          };
           const key = crypto.createPrivateKey(process.env.I3CM_SIGNING_KEY);
-          const expected = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(wantPub, "hex")]), format: "der", type: "spki" });
+          const expected = expectedKeys(wantPub);
           for (const file of fs.readdirSync(".").filter((f) => f !== "SHA256SUMS").sort()) {
             const sha = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
             const text = Buffer.from(["i3cm-dist-v1", repo, tag, file, sha, ""].join("\n"));
             const sig = crypto.sign(null, text, key);
-            if (!crypto.verify(null, text, expected, sig)) throw new Error("signature does not verify with the expected public key " + wantPub);
+            if (!expected.some((e) => crypto.verify(null, text, e.key, sig))) throw new Error("signature does not verify with the expected public key " + wantPub);
             fs.writeFileSync(file + ".sig", sig.toString("hex") + "\n");
             console.log("signed " + file + " (sha256 " + sha + ")");
           }
