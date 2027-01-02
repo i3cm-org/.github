@@ -134,7 +134,21 @@ the pushed digest must equal the digest the build recorded.
   release and, with `I3CM_REGISTRY_TOKEN`, uploaded to `i3cm-org/i3cm-registry` as the release
   `<name>-<version>`. A release that already exists there is never replaced.
 - **Release files** (`dist-command`, e.g. the kernel's WIT package) are attached to the tag's
-  release.
+  release. With `dist-sign: true` the job `sign-dist` adds a `<file>.sig` for each of them, made
+  with the same `I3CM_SIGNING_KEY` and checked against `signing-public-key`; pass the secret on.
+  The signature (ed25519, hex) is over a text of five lines, each ended by a line feed:
+  `i3cm-dist-v1`, the repository (`i3cm-org/...`), the tag, the file name and the SHA-256 of the
+  file in hex. It therefore holds only for this file of this release. It never holds for a module
+  package, whose signature is over the bare SHA-256. To verify (OpenSSL 3, in the
+  directory of the file, `FILE` its bare name, `PUB` the hex key that is the default of
+  `signing-public-key`):
+
+  ```sh
+  printf '%s\n' i3cm-dist-v1 "$REPO" "$TAG" "$FILE" "$(sha256sum < "$FILE" | cut -d' ' -f1)" > text
+  printf '302a300506032b6570032100%s' "$PUB" | perl -ne 'chomp; print pack "H*", $_' > pub.der
+  perl -ne 'chomp; print pack "H*", $_' "$FILE.sig" > sig.bin
+  openssl pkeyutl -verify -pubin -keyform DER -inkey pub.der -rawin -in text -sigfile sig.bin
+  ```
 - **Signed list:** the job `list-entry` writes the list entries (`entries/modules/...`,
   `entries/images/...`) and opens a pull request in the registry. The registry's own workflow then
   checks and signs them. This job is a placeholder: it is skipped unless `tuf-entry: true` is set
@@ -145,8 +159,8 @@ the pushed digest must equal the digest the build recorded.
 Each repository that releases needs:
 
 - An **environment `release`**. Under deployment branches and tags, allow only tags `v*`. Add
-  required reviewers as JSP decides. The jobs `sign-package`, `image-sign`, `publish` and
-  `list-entry` run in it. With required reviewers, each of these jobs waits for approval.
+  required reviewers as JSP decides. The jobs `sign-package`, `sign-dist`,
+  `image-sign`, `publish` and `list-entry` run in it. With required reviewers, each of these jobs waits for approval.
 - The signing secrets (`I3CM_SIGNING_KEY`, `I3CM_COSIGN_KEY`, `I3CM_COSIGN_PASSWORD`,
   `I3CM_REGISTRY_TOKEN`) as **environment secrets of `release`**, not as repository or
   organisation secrets. Otherwise anyone with write access could read them from a workflow of
