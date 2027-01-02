@@ -249,7 +249,7 @@ jobs:
           fs.writeFileSync(file + ".sig", sig.toString("hex") + "\n");
           console.log("signed " + file + " (sha256 " + digest.toString("hex") + ")");
           EOF
-          sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
+          sha256sum -- * | grep -vE ' SHA256SUMS(\.new)?$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
           cat SHA256SUMS
           echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "artifact=i3cm-package-signed-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -319,7 +319,7 @@ jobs:
             console.log("signed " + file + " (sha256 " + sha + ")");
           }
           EOF
-          sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
+          sha256sum -- * | grep -vE ' SHA256SUMS(\.new)?$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
           cat SHA256SUMS
           echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "artifact=i3cm-dist-signed-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -489,12 +489,12 @@ jobs:
         if: inputs.dist-sha256 != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ inputs.dist-sign && needs.sign-dist.outputs.artifact || inputs.dist-artifact }}
+          name: ${{ inputs.dist-sign && (needs.sign-dist.outputs.artifact || 'missing-signed-artifact') || inputs.dist-artifact }}
           path: out/dist
       - name: Verify checksums
         env:
           SIGNED_SHA: ${{ needs.sign-package.outputs.sha256 }}
-          DIST_SHA: ${{ inputs.dist-sign && needs.sign-dist.outputs.sha256 || inputs.dist-sha256 }}
+          DIST_SHA: ${{ inputs.dist-sign && (needs.sign-dist.outputs.sha256 || 'missing-signed-sha256') || inputs.dist-sha256 }}
           DIST_SIGN: ${{ inputs.dist-sign }}
         run: |
           if [ -d out/package ]; then (cd out/package && echo "$SIGNED_SHA  SHA256SUMS" | sha256sum -c - && sha256sum -c SHA256SUMS); fi

@@ -144,10 +144,11 @@ the pushed digest must equal the digest the build recorded.
   `signing-public-key`):
 
   ```sh
-  printf '%s\n' i3cm-dist-v1 "$REPO" "$TAG" "$FILE" "$(sha256sum < "$FILE" | cut -d' ' -f1)" > text
-  printf '302a300506032b6570032100%s' "$PUB" | perl -ne 'chomp; print pack "H*", $_' > pub.der
-  perl -ne 'chomp; print pack "H*", $_' "$FILE.sig" > sig.bin
-  openssl pkeyutl -verify -pubin -keyform DER -inkey pub.der -rawin -in text -sigfile sig.bin
+  t=$(mktemp -d)
+  printf '%s\n' i3cm-dist-v1 "$REPO" "$TAG" "$FILE" "$(sha256sum < "$FILE" | cut -d' ' -f1)" > "$t/text"
+  printf '302a300506032b6570032100%s' "$PUB" | perl -ne 'chomp; print pack "H*", $_' > "$t/pub.der"
+  perl -ne 'chomp; print pack "H*", $_' "$FILE.sig" > "$t/sig.bin"
+  openssl pkeyutl -verify -pubin -keyform DER -inkey "$t/pub.der" -rawin -in "$t/text" -sigfile "$t/sig.bin"
   ```
 - **Signed list:** the job `list-entry` writes the list entries (`entries/modules/...`,
   `entries/images/...`) and opens a pull request in the registry. The registry's own workflow then

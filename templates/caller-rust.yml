@@ -66,6 +66,7 @@ jobs:
       image-roles: '["kernel"]'          # repo: role(s) of the image in the signed list
       tuf-entry: false                   # until the signed list exists
     secrets:
+      # I3CM_SIGNING_KEY: ${{ secrets.I3CM_SIGNING_KEY }}   # only with dist-sign
       I3CM_COSIGN_KEY: ${{ secrets.I3CM_COSIGN_KEY }}
       I3CM_COSIGN_PASSWORD: ${{ secrets.I3CM_COSIGN_PASSWORD }}
       I3CM_REGISTRY_TOKEN: ${{ secrets.I3CM_REGISTRY_TOKEN }}
