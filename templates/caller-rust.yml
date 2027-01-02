@@ -57,6 +57,7 @@ jobs:
       kind: rust-workspace
       dist-sha256: ${{ needs.ci.outputs.dist-sha256 }}
       dist-artifact: ${{ needs.ci.outputs.dist-artifact }}
+      # dist-sign: true                  # adds <file>.sig; also pass I3CM_SIGNING_KEY below
       image-name: ghcr.io/i3cm-org/i3cm-kernel   # repo: the same as in the ci job
       image-sha256: ${{ needs.ci.outputs.image-sha256 }}
       image-digest: ${{ needs.ci.outputs.image-digest }}
@@ -65,6 +66,7 @@ jobs:
       image-roles: '["kernel"]'          # repo: role(s) of the image in the signed list
       tuf-entry: false                   # until the signed list exists
     secrets:
+      # I3CM_SIGNING_KEY: ${{ secrets.I3CM_SIGNING_KEY }}   # only with dist-sign
       I3CM_COSIGN_KEY: ${{ secrets.I3CM_COSIGN_KEY }}
       I3CM_COSIGN_PASSWORD: ${{ secrets.I3CM_COSIGN_PASSWORD }}
       I3CM_REGISTRY_TOKEN: ${{ secrets.I3CM_REGISTRY_TOKEN }}

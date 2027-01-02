@@ -9,7 +9,10 @@
 #   module   the unsigned package signed with ed25519 (the format of the kernel's pack.mjs:
 #            signature over the SHA-256 of the package, hex), checked against the organisation's
 #            public key, attached to the tag's release and uploaded to i3cm-registry
-#   dist     extra release files (e.g. the kernel's WIT package) attached to the tag's release
+#   dist     extra release files (e.g. the kernel's WIT package) attached to the tag's release;
+#            with dist-sign each gets a <file>.sig from the same ed25519 key. What is signed is a
+#            text naming repository, tag and file, never the bare SHA-256: such a signature can
+#            not pass as that of a module package
 #   list     proposal of the signed list's entries as a pull request in i3cm-registry: a gated
 #            placeholder, skipped unless tuf-entry is set and the registry token exists
 #
@@ -45,6 +48,10 @@ on:
         description: "push.yml output dist-artifact."
         type: string
         default: ""
+      dist-sign:
+        description: "Sign each dist file with I3CM_SIGNING_KEY and attach <file>.sig (format: README, Release files)."
+        type: boolean
+        default: false
       image-name:
         description: "Image without tag (as given to push.yml); must belong to the repository."
         type: string
@@ -132,6 +139,8 @@ jobs:
           IMAGE_NAME: ${{ inputs.image-name }}
           IMAGE_SHA: ${{ inputs.image-sha256 }}
           IMAGE_ALIASES: ${{ inputs.image-aliases }}
+          DIST_SHA: ${{ inputs.dist-sha256 }}
+          DIST_SIGN: ${{ inputs.dist-sign }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           fail() { echo "::error::$*"; exit 1; }
@@ -165,6 +174,7 @@ jobs:
             printf '%s' "$IMAGE_NAME" | grep -Eq '^ghcr\.io/i3cm-org/[a-z0-9][a-z0-9._-]*$' || fail "image-name '$IMAGE_NAME' must be ghcr.io/i3cm-org/<name>"
             case " $images " in *" ${IMAGE_NAME##*/} "*) ;; *) fail "$GITHUB_REPOSITORY may not publish image '$IMAGE_NAME'" ;; esac
           fi
+          if [ "$DIST_SIGN" = true ] && [ -z "$DIST_SHA" ]; then fail "dist-sign without dist-sha256"; fi
           for alias in $IMAGE_ALIASES; do
             [ -n "$IMAGE_SHA" ] || fail "image-aliases without an image"
             printf '%s' "$alias" | grep -Eq '^ghcr\.io/i3cm-org/[a-z0-9][a-z0-9._-]*$' || fail "image alias '$alias' must be ghcr.io/i3cm-org/<name>"
@@ -239,7 +249,7 @@ jobs:
           fs.writeFileSync(file + ".sig", sig.toString("hex") + "\n");
           console.log("signed " + file + " (sha256 " + digest.toString("hex") + ")");
           EOF
-          sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
+          sha256sum -- * | grep -vE ' SHA256SUMS(\.new)?$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
           cat SHA256SUMS
           echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "artifact=i3cm-package-signed-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -247,6 +257,76 @@ jobs:
         with:
           name: ${{ steps.sign.outputs.artifact }}
           path: pkg
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-dist:
+    name: sign release files
+    needs: gate
+    if: inputs.dist-sign && inputs.dist-sha256 != ''
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      sha256: ${{ steps.sign.outputs.sha256 }}
+      artifact: ${{ steps.sign.outputs.artifact }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.dist-artifact }}
+          path: dist
+      - name: Verify checksums of the build output
+        env:
+          WANT: ${{ inputs.dist-sha256 }}
+        working-directory: dist
+        run: |
+          echo "$WANT  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          n=0
+          shopt -s dotglob
+          for f in *; do
+            [ "$f" != SHA256SUMS ] || continue
+            [ -f "$f" ] && [ ! -L "$f" ] || { echo "::error::not a plain file: $f"; exit 1; }
+            [[ "$f" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "::error::file name not allowed for signing: $f"; exit 1; }
+            case "$f" in *.sig|SHA256SUMS.new) echo "::error::$f: reserved for this job"; exit 1 ;; esac
+            grep -qxF "$f" <(cut -d' ' -f3- SHA256SUMS) || { echo "::error::file not in SHA256SUMS: $f"; exit 1; }
+            n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || { echo "::error::no file to sign"; exit 1; }
+      - name: Sign
+        id: sign
+        env:
+          I3CM_SIGNING_KEY: ${{ secrets.I3CM_SIGNING_KEY }}
+          WANT_PUB: ${{ inputs.signing-public-key }}
+        working-directory: dist
+        shell: bash # with pipefail
+        run: |
+          [ -n "$I3CM_SIGNING_KEY" ] || { echo "::error::I3CM_SIGNING_KEY is not available (environment release)"; exit 1; }
+          # ed25519 over a text, not over the bare SHA-256 as for module packages (see the head)
+          node - "$WANT_PUB" <<'EOF'
+          const crypto = require("node:crypto"), fs = require("node:fs");
+          const wantPub = process.argv[2];
+          const { GITHUB_REPOSITORY: repo, GITHUB_REF_NAME: tag } = process.env;
+          const key = crypto.createPrivateKey(process.env.I3CM_SIGNING_KEY);
+          const expected = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(wantPub, "hex")]), format: "der", type: "spki" });
+          for (const file of fs.readdirSync(".").filter((f) => f !== "SHA256SUMS").sort()) {
+            const sha = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+            const text = Buffer.from(["i3cm-dist-v1", repo, tag, file, sha, ""].join("\n"));
+            const sig = crypto.sign(null, text, key);
+            if (!crypto.verify(null, text, expected, sig)) throw new Error("signature does not verify with the expected public key " + wantPub);
+            fs.writeFileSync(file + ".sig", sig.toString("hex") + "\n");
+            console.log("signed " + file + " (sha256 " + sha + ")");
+          }
+          EOF
+          sha256sum -- * | grep -vE ' SHA256SUMS(\.new)?$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
+          cat SHA256SUMS
+          echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=i3cm-dist-signed-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.sign.outputs.artifact }}
+          path: dist
           if-no-files-found: error
           retention-days: 7
 
@@ -386,10 +466,11 @@ jobs:
 
   publish:
     name: publish release files
-    needs: [gate, sign-package, image-push, image-sign]
+    needs: [gate, sign-package, sign-dist, image-push, image-sign]
     if: >-
       always() && needs.gate.result == 'success' &&
       (needs.sign-package.result == 'success' || needs.sign-package.result == 'skipped') &&
+      (needs.sign-dist.result == 'success' || needs.sign-dist.result == 'skipped') &&
       (needs.image-sign.result == 'success' || needs.image-sign.result == 'skipped') &&
       (inputs.package-sha256 != '' || inputs.dist-sha256 != '' || inputs.image-sha256 != '')
     runs-on: ubuntu-latest
@@ -408,15 +489,23 @@ jobs:
         if: inputs.dist-sha256 != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ inputs.dist-artifact }}
+          name: ${{ inputs.dist-sign && (needs.sign-dist.outputs.artifact || 'missing-signed-artifact') || inputs.dist-artifact }}
           path: out/dist
       - name: Verify checksums
         env:
           SIGNED_SHA: ${{ needs.sign-package.outputs.sha256 }}
-          DIST_SHA: ${{ inputs.dist-sha256 }}
+          DIST_SHA: ${{ inputs.dist-sign && (needs.sign-dist.outputs.sha256 || 'missing-signed-sha256') || inputs.dist-sha256 }}
+          DIST_SIGN: ${{ inputs.dist-sign }}
         run: |
           if [ -d out/package ]; then (cd out/package && echo "$SIGNED_SHA  SHA256SUMS" | sha256sum -c - && sha256sum -c SHA256SUMS); fi
           if [ -d out/dist ]; then (cd out/dist && echo "$DIST_SHA  SHA256SUMS" | sha256sum -c - && sha256sum -c SHA256SUMS); fi
+          # dist-sign never ends in a release without signatures
+          if [ "$DIST_SIGN" = true ]; then
+            for f in out/dist/*; do
+              case "$f" in *.sig|*/SHA256SUMS) continue ;; esac
+              [ -f "$f.sig" ] || { echo "::error::no signature for $f"; exit 1; }
+            done
+          fi
       - name: Release of the tag
         env:
           GH_TOKEN: ${{ github.token }}
