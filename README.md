@@ -130,7 +130,9 @@ the pushed digest must equal the digest the build recorded.
   creates the GitHub release; the second adds its image to the release notes.
 - **Module packages:** signed in the format of the kernel's `pack.mjs` (ed25519 over the SHA-256
   of the package, hex, `<package>.sig`) with `I3CM_SIGNING_KEY`. The signature is checked against
-  the organisation's public key (input `signing-public-key`). The package is attached to the tag's
+  the organisation's public key (input `signing-public-key`). While the key changes, the input
+  may name several keys separated by spaces (`"<old> <new>"`); the signature must verify with one
+  of them, and the log names which. The package is attached to the tag's
   release and, with `I3CM_REGISTRY_TOKEN`, uploaded to `i3cm-org/i3cm-registry` as the release
   `<name>-<version>`. A release that already exists there is never replaced.
 - **Release files** (`dist-command`, e.g. the kernel's WIT package) are attached to the tag's
